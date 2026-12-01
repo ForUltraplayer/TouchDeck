@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use tauri::AppHandle;
 use windows::core::HSTRING;
+use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -221,6 +222,32 @@ fn is_release_asset_url(url: &str) -> bool {
         && !lower.contains('\\')
 }
 
+// SHA256SUMS sits next to the exe in the same release. Releases published before
+// the file existed have none, and their update is refused rather than applied unchecked.
+fn checksum_url(download_url: &str) -> Option<(String, &str)> {
+    let (base, asset_name) = download_url.rsplit_once('/')?;
+    Some((format!("{base}/SHA256SUMS"), asset_name))
+}
+
+// Reads one line of `sha256sum` output ("<hex>  <name>", "*" marks binary mode).
+fn expected_sha256(sums: &str, asset_name: &str) -> Option<String> {
+    sums.trim_start_matches('\u{feff}').lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> Result<String, String> {
+    let mut digest = [0u8; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) }
+        .ok()
+        .map_err(|e| format!("BCryptHash: {e}"))?;
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn download_and_apply_update(app: &AppHandle, download_url: &str) -> Result<(), String> {
     if !is_release_asset_url(download_url) {
         return Err(t(Text::DownloadUrlNotAllowed).into());
@@ -236,9 +263,19 @@ pub fn download_and_apply_update(app: &AppHandle, download_url: &str) -> Result<
     fs::write(&probe, b"1").map_err(|_| t(Text::InstallDirNotWritable).to_string())?;
     let _ = fs::remove_file(&probe);
 
+    // Only the last path segment changes, so this stays inside the validated release.
+    let (sums_url, asset_name) =
+        checksum_url(download_url).ok_or_else(|| t(Text::DownloadUrlNotAllowed).to_string())?;
+    let sums = winhttp_get(&sums_url, 64 * 1024).map_err(|e| detail(Text::ChecksumUnavailable, e))?;
+    let expected = expected_sha256(&String::from_utf8_lossy(&sums), asset_name)
+        .ok_or_else(|| t(Text::ChecksumUnavailable).to_string())?;
+
     let bytes = winhttp_get(download_url, 128 * 1024 * 1024)?;
     if bytes.len() < 1_000_000 || &bytes[..2] != b"MZ" {
         return Err(t(Text::DownloadedExeInvalid).into());
+    }
+    if sha256_hex(&bytes)? != expected {
+        return Err(t(Text::ChecksumMismatch).into());
     }
 
     let new_exe = std::env::temp_dir().join("touchdeck_update_new.exe");
@@ -309,6 +346,45 @@ mod tests {
         assert_eq!(
             pick_portable_exe_asset(&release).as_deref(),
             Some("https://example.com/portable.exe")
+        );
+    }
+
+    #[test]
+    fn checksum_url_points_at_the_same_release() {
+        let base = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/v0.3.4");
+        let url = format!("{base}/TouchDeck-v0.3.4-windows-x64.exe");
+        let (sums, name) = checksum_url(&url).unwrap();
+        assert_eq!(sums, format!("{base}/SHA256SUMS"));
+        assert!(is_release_asset_url(&sums));
+        assert_eq!(name, "TouchDeck-v0.3.4-windows-x64.exe");
+    }
+
+    #[test]
+    fn expected_sha256_reads_sha256sum_lines() {
+        let exe = "TouchDeck-v0.3.4-windows-x64.exe";
+        let hash = "e311a533277950c782312677fc20c72c56eddb9c003d3a31a996066497a0854c";
+        let sums = format!(
+            "\u{feff}{}  TouchDeck-v0.3.4-windows-x64-setup.exe\r\n{}  {exe}\r\n",
+            "a".repeat(64),
+            hash.to_ascii_uppercase()
+        );
+        assert_eq!(expected_sha256(&sums, exe).as_deref(), Some(hash));
+        assert_eq!(expected_sha256(&format!("{hash} *{exe}\n"), exe).as_deref(), Some(hash));
+        assert_eq!(expected_sha256(&sums, "TouchDeck.exe"), None);
+        assert_eq!(expected_sha256(&format!("{}  {exe}\n", &hash[..63]), exe), None);
+        assert_eq!(expected_sha256(&format!("{}g  {exe}\n", &hash[..63]), exe), None);
+        assert_eq!(expected_sha256("", exe), None);
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_digests() {
+        assert_eq!(
+            sha256_hex(b"").unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

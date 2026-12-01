@@ -140,6 +140,8 @@ pub enum Text {
     ExePathFailed,
     InstallDirNotWritable,
     DownloadedExeInvalid,
+    ChecksumUnavailable,
+    ChecksumMismatch,
     TempFileSaveFailed,
     UpdateScriptFailed,
     UpdaterLaunchFailed,
@@ -377,6 +379,16 @@ impl Text {
                 "다운로드된 실행 파일이 올바르지 않습니다.",
                 "The downloaded executable is not valid.",
                 "ダウンロードした実行ファイルが正しくありません。",
+            ],
+            Text::ChecksumUnavailable => [
+                "이 릴리즈에서 무결성 확인용 해시(SHA256SUMS)를 받지 못해 자동 교체를 중단했습니다. 릴리즈 페이지에서 직접 다운로드해 주세요.",
+                "The update was stopped because this release's checksum file (SHA256SUMS) could not be read. Please download it from the releases page.",
+                "このリリースのチェックサムファイル (SHA256SUMS) を取得できなかったため、自動更新を中止しました。リリースページから直接ダウンロードしてください。",
+            ],
+            Text::ChecksumMismatch => [
+                "다운로드한 실행 파일의 해시가 릴리즈에 게시된 값과 달라 교체하지 않았습니다.",
+                "The downloaded executable does not match the checksum published with the release, so it was not installed.",
+                "ダウンロードした実行ファイルのハッシュがリリースの公開値と一致しないため、置き換えませんでした。",
             ],
             Text::TempFileSaveFailed => [
                 "임시 파일 저장 실패",

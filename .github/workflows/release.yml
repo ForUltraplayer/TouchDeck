@@ -75,20 +75,42 @@ jobs:
 
           $stage = Join-Path $env:RUNNER_TEMP "release-$tag"
           $portableDir = Join-Path $stage "portable"
-          New-Item -ItemType Directory -Path (Join-Path $portableDir "data") -Force | Out-Null
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+          # Compress-Archive drops empty folders, so an empty data/ never reached the zip.
+          # portable.flag is the marker config.rs checks; the app creates data/ beside it.
+          Set-Content -Path (Join-Path $portableDir "portable.flag") -Encoding ascii `
+            -Value "TouchDeck portable mode: settings are stored in the data folder next to TouchDeck.exe."
 
           $exeOut = Join-Path $stage "TouchDeck-$tag-windows-x64.exe"
           $zipOut = Join-Path $stage "TouchDeck-$tag-windows-x64-portable.zip"
           Copy-Item $exeSrc $exeOut -Force
           Copy-Item $exeSrc (Join-Path $portableDir "TouchDeck.exe") -Force
           Compress-Archive -Path "$portableDir\*" -DestinationPath $zipOut -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipOut)
+          try { $zipEntries = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+          foreach ($required in "TouchDeck.exe", "portable.flag") {
+            if ($zipEntries -notcontains $required) {
+              throw "Portable zip is missing $required (entries: $($zipEntries -join ', '))"
+            }
+          }
+
           # The in-app updater downloads the plain exe (it skips names containing "setup").
           $setupOut = Join-Path $stage "TouchDeck-$tag-windows-x64-setup.exe"
           Copy-Item $setupSrc.FullName $setupOut -Force
 
+          # sha256sum format; the in-app updater checks the downloaded exe against this file.
+          $sumsOut = Join-Path $stage "SHA256SUMS"
+          $sumLines = foreach ($asset in $setupOut, $exeOut, $zipOut) {
+            "{0}  {1}" -f (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $asset -Leaf)
+          }
+          [System.IO.File]::WriteAllText($sumsOut, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Get-Content $sumsOut
+
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $setupOut $exeOut $zipOut --clobber
+            gh release upload $tag $setupOut $exeOut $zipOut $sumsOut --clobber
           } else {
-            gh release create $tag $setupOut $exeOut $zipOut --title "TouchDeck $tag" --generate-notes
+            gh release create $tag $setupOut $exeOut $zipOut $sumsOut --title "TouchDeck $tag" --generate-notes
           }
