@@ -2,19 +2,24 @@ use crate::i18n::{detail, t, Text};
 use crate::win_com::ComGuard;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{RPC_E_DISCONNECTED, RPC_E_SERVER_DIED, RPC_E_SERVER_DIED_DNE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, IMMDeviceEnumerator,
     MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL,
@@ -298,30 +303,108 @@ pub fn switch_audio_device(device_id: Option<&str>) -> Result<String, String> {
     Ok(target.name.clone())
 }
 
-pub fn get_now_playing() -> Option<NowPlayingInfo> {
+// Each RequestAsync opens a new NPSMSvc client that enumerates sessions and subscribes to
+// their change notifications. Creating one per 2.5 s poll is the suspected cause of
+// touchdeck and NPSMSvc CPU and context switches climbing together (a dropped manager may
+// stay registered and keep receiving notifications), so a single manager is kept for the
+// whole process. The class is agile (Send + Sync), so pool threads can share it.
+struct SmtcState {
+    manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    last_request: Option<Instant>,
+}
+
+static SMTC_STATE: Mutex<SmtcState> = Mutex::new(SmtcState {
+    manager: None,
+    last_request: None,
+});
+
+// Minimum gap between RequestAsync calls, so a failing service is not reconnected every poll.
+const SMTC_REQUEST_INTERVAL: Duration = Duration::from_secs(30);
+
+static SMTC_MTA_PIN: Once = Once::new();
+
+// Errors meaning the NPSMSvc connection itself is gone (e.g. the service restarted).
+fn is_rpc_disconnect(code: HRESULT) -> bool {
+    [
+        RPC_E_DISCONNECTED,
+        RPC_E_SERVER_DIED,
+        RPC_E_SERVER_DIED_DNE,
+        HRESULT::from_win32(1722), // RPC_S_SERVER_UNAVAILABLE
+        HRESULT::from_win32(1726), // RPC_S_CALL_FAILED
+        HRESULT::from_win32(1727), // RPC_S_CALL_FAILED_DNE
+    ]
+    .contains(&code)
+}
+
+fn smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+    // The cached manager's proxies live in the process MTA. windows-rs pins the MTA only when
+    // its first factory lookup hits CO_E_NOTINITIALIZED; if another thread (e.g. the WMI
+    // query's ComGuard::mta) held the MTA at that moment, COM would tear it down once that
+    // thread uninitialized and the cached manager would die. The cookie is never released.
+    SMTC_MTA_PIN.call_once(|| unsafe {
+        let _ = CoIncrementMTAUsage();
+    });
+    let Ok(mut state) = SMTC_STATE.lock() else {
+        return None;
+    };
+    if let Some(mgr) = &state.manager {
+        return Some(mgr.clone());
+    }
+    if state
+        .last_request
+        .is_some_and(|t| t.elapsed() < SMTC_REQUEST_INTERVAL)
+    {
+        return None;
+    }
+    state.last_request = Some(Instant::now());
     let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .ok()?
         .get()
         .ok()?;
-    let session = mgr.GetCurrentSession().ok()?;
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = props.Title().ok()?.to_string();
-    let artist = props.Artist().ok().map(|s| s.to_string()).unwrap_or_default();
+    state.manager = Some(mgr.clone());
+    Some(mgr)
+}
+
+fn read_now_playing(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> windows::core::Result<Option<NowPlayingInfo>> {
+    let session = mgr.GetCurrentSession()?;
+    let props = session.TryGetMediaPropertiesAsync()?.get()?;
+    let title = props.Title()?.to_string();
+    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
     let playing = session
         .GetPlaybackInfo()
-        .ok()
-        .and_then(|p| p.PlaybackStatus().ok())
+        .and_then(|p| p.PlaybackStatus())
         .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
 
     if title.is_empty() && artist.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(NowPlayingInfo {
+    Ok(Some(NowPlayingInfo {
         title,
         artist,
         playing,
-    })
+    }))
+}
+
+pub fn get_now_playing() -> Option<NowPlayingInfo> {
+    let mgr = smtc_manager()?;
+    match read_now_playing(&mgr) {
+        Ok(info) => info,
+        // Only a lost NPSMSvc connection drops the cached manager; the next poll reconnects,
+        // limited by SMTC_REQUEST_INTERVAL. Reconnects stay rare because every dropped manager
+        // may stay registered with the service.
+        Err(e) if is_rpc_disconnect(e.code()) => {
+            if let Ok(mut state) = SMTC_STATE.lock() {
+                state.manager = None;
+            }
+            None
+        }
+        // No current session (a null result, code 0) or a session-level failure such as the
+        // source app closing mid-call: nothing to show, keep the manager.
+        Err(_) => None,
+    }
 }
 
 fn tap_vk(vk: VIRTUAL_KEY, extended: bool) {
@@ -503,6 +586,34 @@ mod tests {
         assert_eq!(parse_vk("Left"), Some((VK_LEFT, true)));
         assert_eq!(parse_vk("Win"), Some((VK_LWIN, true)));
         assert_eq!(parse_vk("UnknownKeyName"), None);
+    }
+
+    #[test]
+    fn only_rpc_disconnects_drop_the_cached_smtc_manager() {
+        assert!(is_rpc_disconnect(RPC_E_DISCONNECTED));
+        assert!(is_rpc_disconnect(RPC_E_SERVER_DIED_DNE));
+        assert!(is_rpc_disconnect(HRESULT::from_win32(1722)));
+        assert!(!is_rpc_disconnect(HRESULT(0)));
+        assert!(!is_rpc_disconnect(windows::Win32::Foundation::E_FAIL));
+    }
+
+    // Single test so the shared SMTC_STATE is not raced by parallel tests.
+    #[test]
+    fn smtc_manager_gates_reconnects_and_reuses_the_cached_instance() {
+        {
+            let mut state = SMTC_STATE.lock().unwrap();
+            state.manager = None;
+            state.last_request = Some(Instant::now());
+        }
+        assert!(smtc_manager().is_none(), "a recent request must block another RequestAsync");
+
+        SMTC_STATE.lock().unwrap().last_request = None;
+        let Some(first) = smtc_manager() else {
+            // No Now Playing service on this machine (e.g. a server CI image).
+            return;
+        };
+        let second = smtc_manager().expect("cached manager");
+        assert_eq!(first.as_raw(), second.as_raw());
     }
 
     #[test]
