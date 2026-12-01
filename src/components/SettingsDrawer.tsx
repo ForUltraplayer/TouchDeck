@@ -38,7 +38,10 @@ export const SettingsDrawer: React.FC<Props> = ({
   const [updating, setUpdating] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [dcClientId, setDcClientId] = useState(config.discord?.clientId ?? "");
-  const [dcClientSecret, setDcClientSecret] = useState(config.discord?.clientSecret ?? "");
+  const [dcClientSecret, setDcClientSecret] = useState("");
+  // A blank secret field reuses the stored secret, but only for the same client id.
+  const dcReuseSecret =
+    !!config.discord?.clientSecretSet && dcClientId.trim() === config.discord.clientId;
 
   useEffect(() => {
     api.getEnvInfo().then(setEnvInfo).catch(() => {});
@@ -546,7 +549,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                 type="text"
                 value={dcClientSecret}
                 onChange={(e) => setDcClientSecret(e.target.value)}
-                placeholder="OAuth2 Client Secret"
+                placeholder={dcReuseSecret ? t("settings.discordSecretStored") : "OAuth2 Client Secret"}
               />
             </div>
           </div>
@@ -554,7 +557,7 @@ export const SettingsDrawer: React.FC<Props> = ({
             <button
               type="button"
               className="btn-primary"
-              disabled={!dcClientId.trim() || !dcClientSecret.trim()}
+              disabled={!dcClientId.trim() || (!dcClientSecret.trim() && !dcReuseSecret)}
               onClick={async () => {
                 try {
                   await api.authorizeDiscord(dcClientId.trim(), dcClientSecret.trim());

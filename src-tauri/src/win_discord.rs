@@ -341,8 +341,14 @@ fn run_worker(app: AppHandle, state_lock: Arc<Mutex<DiscordState>>, rx: Receiver
                     client_secret,
                 } => {
                     let saved = save_discord_cfg(&app, |cur| {
-                        cur.client_id = client_id.trim().to_string();
-                        cur.client_secret = client_secret.trim().to_string();
+                        let client_id = client_id.trim();
+                        let client_secret = client_secret.trim();
+                        // The webview never gets the stored secret back, so a blank one
+                        // re-authorizes the same client id with the stored secret.
+                        if !client_secret.is_empty() || cur.client_id != client_id {
+                            cur.client_secret = client_secret.to_string();
+                        }
+                        cur.client_id = client_id.to_string();
                         cur.access_token.clear();
                         cur.refresh_token.clear();
                     });

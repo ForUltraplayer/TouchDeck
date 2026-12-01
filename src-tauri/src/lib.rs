@@ -443,6 +443,12 @@ fn enable_portable_mode_sync() -> Result<String, String> {
             std::fs::copy(current.join("config.json"), target.join("config.json"))
                 .map_err(|e| detail(Text::ConfigCopyFailed, e))?;
         }
+        // Same Windows user on the same PC, so the encrypted Discord secrets stay readable.
+        let secrets = current.join(config::DISCORD_SECRETS_FILE);
+        if secrets.exists() {
+            std::fs::copy(&secrets, target.join(config::DISCORD_SECRETS_FILE))
+                .map_err(|e| detail(Text::ConfigCopyFailed, e))?;
+        }
         if let Ok(entries) = std::fs::read_dir(current.join("assets")) {
             for entry in entries.flatten() {
                 let p = entry.path();

@@ -233,6 +233,7 @@ const ko = {
   "settings.discordAuthPrompt": "Discord 앱에 뜨는 '승인(Authorize)' 창을 확인해 주세요.",
   "settings.discordError": "Discord 연결 오류: {error}",
   "settings.discordAuthorize": "Discord 승인 / 연결",
+  "settings.discordSecretStored": "설정됨 (바꿀 때만 입력)",
   "settings.discordDisconnect": "연결 해제",
   "settings.discordHint":
     "* Discord Developer Portal → New Application → OAuth2 Redirects에 {url} 추가 후 ID/Secret 입력",
@@ -509,6 +510,7 @@ const en: Record<TKey, string> = {
   "settings.discordAuthPrompt": "Check the Authorize prompt in the Discord app.",
   "settings.discordError": "Discord connection error: {error}",
   "settings.discordAuthorize": "Authorize / connect Discord",
+  "settings.discordSecretStored": "Set (enter only to change)",
   "settings.discordDisconnect": "Disconnect",
   "settings.discordHint":
     "* Discord Developer Portal → New Application → add {url} under OAuth2 Redirects, then enter the ID and secret",
@@ -783,6 +785,7 @@ const ja: Record<TKey, string> = {
   "settings.discordAuthPrompt": "Discord アプリに表示される「認証 (Authorize)」画面を確認してください。",
   "settings.discordError": "Discord 接続エラー: {error}",
   "settings.discordAuthorize": "Discord を認証 / 接続",
+  "settings.discordSecretStored": "設定済み (変更時のみ入力)",
   "settings.discordDisconnect": "接続を解除",
   "settings.discordHint":
     "* Discord Developer Portal → New Application → OAuth2 Redirects に {url} を追加し、ID / Secret を入力してください",

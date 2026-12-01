@@ -90,11 +90,10 @@ export type ButtonAction =
       metrics?: string[];
     };
 
+// The backend never sends the client secret or the tokens, only whether a secret is stored.
 export interface DiscordConfig {
   clientId: string;
-  clientSecret: string;
-  accessToken: string;
-  refreshToken: string;
+  clientSecretSet?: boolean;
 }
 
 export interface DiscordState {

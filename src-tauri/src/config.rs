@@ -5,6 +5,15 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
+
+/// DPAPI-encrypted Discord secrets, next to config.json in the data folder.
+pub const DISCORD_SECRETS_FILE: &str = "discord_secrets.dat";
+const DPAPI_ENTROPY: &[u8] = b"TouchDeck.discord";
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 // User-facing message left by a config reset, handed to the UI once.
@@ -59,7 +68,11 @@ pub struct ThemeConfig {
     pub icon_rounded: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+// The secrets still deserialize so that plaintext values in older config.json
+// files can be migrated, but they are never serialized: config.json, its backups,
+// exports and the webview only get the client id and whether a secret is stored.
+// They live in DISCORD_SECRETS_FILE, encrypted for the current Windows user.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordConfig {
     #[serde(default)]
@@ -70,6 +83,30 @@ pub struct DiscordConfig {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: String,
+}
+
+impl Serialize for DiscordConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("DiscordConfig", 2)?;
+        out.serialize_field("clientId", &self.client_id)?;
+        out.serialize_field("clientSecretSet", &!self.client_secret.is_empty())?;
+        out.end()
+    }
+}
+
+impl DiscordConfig {
+    fn has_secrets(&self) -> bool {
+        !self.client_secret.is_empty() || !self.access_token.is_empty() || !self.refresh_token.is_empty()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscordSecrets {
+    client_secret: String,
+    access_token: String,
+    refresh_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,21 +516,118 @@ fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg
 }
 
-fn save_config_to_dir(dir: &Path, cfg: &DeckConfig) -> Result<(), String> {
-    let cfg_path = dir.join("config.json");
+fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     // Per-process temp name so two processes never write into the same temp file.
-    let tmp_path = dir.join(format!("config.json.{}.tmp", std::process::id()));
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp_path = dir.join(format!("{name}.{}.tmp", std::process::id()));
     let written = fs::File::create(&tmp_path)
         .and_then(|mut f| {
-            f.write_all(json.as_bytes())?;
+            f.write_all(bytes)?;
             f.sync_all()
         })
-        .and_then(|_| fs::rename(&tmp_path, &cfg_path));
+        .and_then(|_| fs::rename(&tmp_path, dir.join(name)));
     if written.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     written.map_err(|e| e.to_string())
+}
+
+// DPAPI with the current-user scope: only this Windows account on this PC can decrypt.
+fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_ptr() as *mut u8,
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if protect {
+            CryptProtectData(
+                &data_in,
+                PCWSTR::null(),
+                Some(&entropy as *const _),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        } else {
+            CryptUnprotectData(
+                &data_in,
+                None,
+                Some(&entropy as *const _),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let out = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(data_out.pbData as _));
+        Ok(out)
+    }
+}
+
+// Without any secret the file is removed, so a cleared authorization leaves nothing behind.
+fn save_discord_secrets(dir: &Path, dc: &DiscordConfig) -> Result<(), String> {
+    if !dc.has_secrets() {
+        return match fs::remove_file(dir.join(DISCORD_SECRETS_FILE)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let json = serde_json::to_vec(&DiscordSecrets {
+        client_secret: dc.client_secret.clone(),
+        access_token: dc.access_token.clone(),
+        refresh_token: dc.refresh_token.clone(),
+    })
+    .map_err(|e| e.to_string())?;
+    write_file_atomic(dir, DISCORD_SECRETS_FILE, &dpapi(&json, true)?)
+}
+
+// A missing or undecryptable file (another Windows user or PC, e.g. a copied
+// portable folder) leaves the secrets empty: Discord then needs a new
+// authorization, and the rest of the config still loads.
+fn fill_discord_secrets(dir: &Path, dc: &mut DiscordConfig) {
+    let secrets = fs::read(dir.join(DISCORD_SECRETS_FILE))
+        .ok()
+        .and_then(|blob| dpapi(&blob, false).ok())
+        .and_then(|json| serde_json::from_slice::<DiscordSecrets>(&json).ok())
+        .unwrap_or_default();
+    dc.client_secret = secrets.client_secret;
+    dc.access_token = secrets.access_token;
+    dc.refresh_token = secrets.refresh_token;
+}
+
+fn save_config_to_dir(dir: &Path, cfg: &DeckConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    // Secrets first: config.json no longer carries them, so a failed encryption
+    // must stop the save before config.json is rewritten.
+    save_discord_secrets(dir, &cfg.discord)?;
+    write_file_atomic(dir, "config.json", json.as_bytes())
+}
+
+// Backups accumulate next to config.json, so the plaintext Discord secrets of an
+// older config.json are left out of them. Bytes that are not JSON at all cannot
+// be redacted and are kept as they are.
+fn strip_backup_secrets(bytes: &[u8]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    let Some(discord) = val.get_mut("discord").and_then(|d| d.as_object_mut()) else {
+        return bytes.to_vec();
+    };
+    let removed = ["clientSecret", "accessToken", "refreshToken"]
+        .iter()
+        .filter(|key| discord.remove(**key).is_some())
+        .count();
+    if removed == 0 {
+        return bytes.to_vec();
+    }
+    serde_json::to_vec_pretty(&val).unwrap_or_default()
 }
 
 // Writes `bytes` next to config.json as `config.json.<tag>-<unix_secs>`; an
@@ -546,9 +680,19 @@ fn load_or_recover_config_in(dir: &Path) -> Result<(DeckConfig, Option<String>),
         }
     };
     match serde_json::from_slice::<DeckConfig>(&bytes) {
-        Ok(cfg) => Ok((sanitize_config(cfg), None)),
+        Ok(mut cfg) => {
+            if cfg.discord.has_secrets() {
+                // config.json from before the encrypted store: move the plaintext secrets
+                // into it and rewrite config.json without them. On failure the file stays
+                // as it was and the secrets are still used from memory.
+                let _ = save_config_to_dir(dir, &cfg);
+            } else {
+                fill_discord_secrets(dir, &mut cfg.discord);
+            }
+            Ok((sanitize_config(cfg), None))
+        }
         Err(_) => {
-            let bak_path = write_config_backup(dir, "corrupt", &bytes)
+            let bak_path = write_config_backup(dir, "corrupt", &strip_backup_secrets(&bytes))
                 .map_err(|e| detail(Text::ConfigCorruptBackupFailed, e))?;
             let def = DeckConfig::default();
             save_config_to_dir(dir, &def)?;
@@ -571,17 +715,6 @@ fn load_config_unlocked() -> Result<DeckConfig, String> {
     Ok(cfg)
 }
 
-fn merge_ui_discord(merged: &mut DeckConfig, disk: &DeckConfig) {
-    if merged.discord.access_token.is_empty() && merged.discord.refresh_token.is_empty() {
-        if !disk.discord.access_token.is_empty() || !disk.discord.refresh_token.is_empty() {
-            merged.discord = disk.discord.clone();
-        } else if merged.discord.client_id.is_empty() && !disk.discord.client_id.is_empty() {
-            merged.discord.client_id = disk.discord.client_id.clone();
-            merged.discord.client_secret = disk.discord.client_secret.clone();
-        }
-    }
-}
-
 pub fn load_config() -> Result<DeckConfig, String> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_config_unlocked()?;
@@ -600,10 +733,12 @@ pub fn save_config(cfg: &DeckConfig) -> Result<(), String> {
 pub fn save_config_from_ui(cfg: &DeckConfig) -> Result<(), String> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut merged = sanitize_config(cfg.clone());
-    // An unreadable disk config aborts the save: writing without the merge
-    // would drop the stored Discord tokens.
+    // An unreadable disk config aborts the save: writing without it would drop
+    // the stored Discord secrets.
     let disk = load_config_unlocked()?;
-    merge_ui_discord(&mut merged, &disk);
+    // The webview never receives the Discord secrets and changes this section only
+    // through the Discord commands, so the stored section always wins.
+    merged.discord = disk.discord;
     // Autostart is managed by its dedicated command, so UI saves never clobber it.
     merged.autostart = disk.autostart;
     save_config_unlocked(&merged)?;
@@ -633,10 +768,15 @@ pub fn update_discord_config<F: FnOnce(&mut DiscordConfig)>(f: F) -> Result<Disc
 /// recovers, rewrites or backs up config.json; any failure yields `None`.
 pub fn read_discord_config() -> Option<DiscordConfig> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = fs::read(get_data_dir().ok()?.join("config.json")).ok()?;
-    serde_json::from_slice::<DeckConfig>(&bytes)
-        .ok()
-        .map(|cfg| cfg.discord)
+    let dir = get_data_dir().ok()?;
+    let bytes = fs::read(dir.join("config.json")).ok()?;
+    let mut discord = serde_json::from_slice::<DeckConfig>(&bytes).ok()?.discord;
+    // Plaintext secrets of a not yet migrated config.json are used as they are;
+    // without a client id there is nothing to decrypt for.
+    if !discord.has_secrets() && !discord.client_id.is_empty() {
+        fill_discord_secrets(&dir, &mut discord);
+    }
+    Some(discord)
 }
 
 /// Returns the pending config-reset notice, if any, and clears it.
@@ -661,7 +801,7 @@ fn import_config_in<F: FnOnce(DeckConfig) -> DeckConfig>(
         next.autostart = disk.autostart;
     }
     let current = fs::read(dir.join("config.json")).map_err(|e| e.to_string())?;
-    write_config_backup(dir, "before-import", &current)
+    write_config_backup(dir, "before-import", &strip_backup_secrets(&current))
         .map_err(|e| detail(Text::ImportBackupFailed, e))?;
     save_config_to_dir(dir, &next)?;
     Ok(next)
@@ -734,19 +874,134 @@ mod tests {
         assert!(!out.pages.is_empty());
     }
 
-    #[test]
-    fn merge_ui_discord_preserves_disk_tokens_when_ui_stale() {
-        let mut ui = DeckConfig::default();
-        let mut disk = DeckConfig::default();
-        disk.discord.client_id = "cid".into();
-        disk.discord.client_secret = "csec".into();
-        disk.discord.access_token = "acc".into();
-        disk.discord.refresh_token = "ref".into();
+    fn discord_with_secrets() -> DiscordConfig {
+        DiscordConfig {
+            client_id: "cid".into(),
+            client_secret: "csec-plain".into(),
+            access_token: "acc-plain".into(),
+            refresh_token: "ref-plain".into(),
+        }
+    }
 
-        merge_ui_discord(&mut ui, &disk);
-        assert_eq!(ui.discord.access_token, "acc");
-        assert_eq!(ui.discord.refresh_token, "ref");
-        assert_eq!(ui.discord.client_id, "cid");
+    fn assert_no_secret_text(bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        for secret in ["csec-plain", "acc-plain", "ref-plain"] {
+            assert!(!text.contains(secret), "{secret} leaked into {text}");
+        }
+    }
+
+    #[test]
+    fn serialized_config_carries_only_client_id_and_secret_flag() {
+        let mut cfg = DeckConfig::default();
+        cfg.discord = discord_with_secrets();
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            json["discord"],
+            serde_json::json!({ "clientId": "cid", "clientSecretSet": true })
+        );
+        assert_no_secret_text(&serde_json::to_vec(&cfg).unwrap());
+
+        // What the webview sends back deserializes without secrets.
+        let back: DeckConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.discord.client_id, "cid");
+        assert!(!back.discord.has_secrets());
+        cfg.discord.client_secret.clear();
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["discord"]["clientSecretSet"], false);
+    }
+
+    #[test]
+    fn dpapi_round_trips_and_rejects_other_data() {
+        let blob = dpapi(b"secret", true).unwrap();
+        assert!(!blob.windows(6).any(|w| w == b"secret"));
+        assert_eq!(dpapi(&blob, false).unwrap(), b"secret");
+        assert!(dpapi(b"not a dpapi blob", false).is_err());
+    }
+
+    #[test]
+    fn plaintext_secrets_migrate_to_encrypted_file() {
+        let dir = test_dir("migrate");
+        let mut legacy = serde_json::to_value(DeckConfig::default()).unwrap();
+        legacy["discord"] = serde_json::json!({
+            "clientId": "cid",
+            "clientSecret": "csec-plain",
+            "accessToken": "acc-plain",
+            "refreshToken": "ref-plain"
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let (loaded, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(loaded.discord.client_secret, "csec-plain");
+        assert_eq!(loaded.discord.access_token, "acc-plain");
+        assert_eq!(loaded.discord.refresh_token, "ref-plain");
+        assert_no_secret_text(&fs::read(dir.join("config.json")).unwrap());
+        let blob = fs::read(dir.join(DISCORD_SECRETS_FILE)).unwrap();
+        assert_no_secret_text(&blob);
+
+        // The rewritten config.json loads its secrets back from the encrypted file.
+        let (reloaded, _) = load_or_recover_config_in(&dir).unwrap();
+        assert_eq!(reloaded.discord.client_id, "cid");
+        assert_eq!(reloaded.discord.refresh_token, "ref-plain");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undecryptable_secrets_file_loads_config_without_secrets() {
+        let dir = test_dir("undecryptable");
+        let mut cfg = DeckConfig::default();
+        cfg.pages[0].name = "kept".into();
+        cfg.discord.client_id = "cid".into();
+        save_config_to_dir(&dir, &cfg).unwrap();
+        fs::write(dir.join(DISCORD_SECRETS_FILE), b"copied from another PC").unwrap();
+
+        let (loaded, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(loaded.pages[0].name, "kept");
+        assert_eq!(loaded.discord.client_id, "cid");
+        assert!(!loaded.discord.has_secrets());
+        assert!(backups_in(&dir, "corrupt").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_all_secrets_removes_the_file() {
+        let dir = test_dir("clear");
+        let mut cfg = DeckConfig::default();
+        cfg.discord = discord_with_secrets();
+        save_config_to_dir(&dir, &cfg).unwrap();
+        assert!(dir.join(DISCORD_SECRETS_FILE).exists());
+
+        cfg.discord.access_token.clear();
+        cfg.discord.refresh_token.clear();
+        save_config_to_dir(&dir, &cfg).unwrap();
+        let (loaded, _) = load_or_recover_config_in(&dir).unwrap();
+        assert_eq!(loaded.discord.client_secret, "csec-plain");
+        assert!(loaded.discord.access_token.is_empty());
+
+        cfg.discord.client_secret.clear();
+        save_config_to_dir(&dir, &cfg).unwrap();
+        assert!(!dir.join(DISCORD_SECRETS_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_leave_out_plaintext_secrets() {
+        let mut legacy = serde_json::to_value(DeckConfig::default()).unwrap();
+        legacy["discord"] = serde_json::json!({
+            "clientId": "cid",
+            "clientSecret": "csec-plain",
+            "accessToken": "acc-plain"
+        });
+        let stripped = strip_backup_secrets(&serde_json::to_vec(&legacy).unwrap());
+        assert_no_secret_text(&stripped);
+        let back: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(back["discord"]["clientId"], "cid");
+        assert_eq!(back["grid"], legacy["grid"]);
+
+        // Unchanged when there is nothing to strip or nothing parseable.
+        let clean = serde_json::to_vec_pretty(&DeckConfig::default()).unwrap();
+        assert_eq!(strip_backup_secrets(&clean), clean);
+        assert_eq!(strip_backup_secrets(b"{not valid json"), b"{not valid json");
     }
 
     #[test]
@@ -889,6 +1144,31 @@ mod tests {
         assert_eq!(fs::read(&backups[0]).unwrap(), before);
         let (reloaded, _) = load_or_recover_config_in(&dir).unwrap();
         assert_eq!(reloaded.discord.access_token, "acc");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_backup_of_legacy_config_leaves_out_secrets() {
+        let dir = test_dir("import_legacy");
+        let mut legacy = serde_json::to_value(DeckConfig::default()).unwrap();
+        legacy["discord"] = serde_json::json!({
+            "clientId": "cid",
+            "clientSecret": "csec-plain",
+            "accessToken": "acc-plain",
+            "refreshToken": "ref-plain"
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        // Keep the plaintext on disk, as if the migration had failed.
+        let disk: DeckConfig = serde_json::from_value(legacy).unwrap();
+
+        let saved = import_config_in(&dir, disk, |_| DeckConfig::default()).unwrap();
+        assert_eq!(saved.discord.refresh_token, "ref-plain");
+        let backups = backups_in(&dir, "before-import");
+        assert_eq!(backups.len(), 1);
+        assert_no_secret_text(&fs::read(&backups[0]).unwrap());
+        assert_no_secret_text(&fs::read(dir.join("config.json")).unwrap());
+        let (reloaded, _) = load_or_recover_config_in(&dir).unwrap();
+        assert_eq!(reloaded.discord.access_token, "acc-plain");
         let _ = fs::remove_dir_all(&dir);
     }
 
