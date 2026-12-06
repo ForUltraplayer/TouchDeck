@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n, type TKey } from "../i18n";
 import type { StockErrorKind, StockMarket, StockSearchHit } from "../types";
+import { onSearchKeyDown } from "./stockSearchKey";
 
 const DEBOUNCE_MS = 300;
 const MIN_QUERY_CHARS = 2;
@@ -80,7 +81,10 @@ export default function StockSymbolSearch({ onPick }: Props) {
           if (seq === seqRef.current) setHits(result);
         })
         .catch((kind: StockErrorKind) => {
-          if (seq === seqRef.current) setError(ERROR_KEYS[kind] ? kind : "network");
+          if (seq !== seqRef.current) return;
+          // The previous query's results would otherwise stay under the error and take a click or Enter.
+          setHits(null);
+          setError(ERROR_KEYS[kind] ? kind : "network");
         })
         .finally(() => {
           if (seq === seqRef.current) setLoading(false);
@@ -112,6 +116,7 @@ export default function StockSymbolSearch({ onPick }: Props) {
             value={query}
             placeholder={t("editor.stockSearchPlaceholder")}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => onSearchKeyDown(e, loading ? null : hits, (h) => pick(h.market, h.symbol))}
           />
         </div>
         <div>

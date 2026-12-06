@@ -394,10 +394,11 @@ pub struct SearchHit {
     pub name: String,
 }
 
-// Keeps only hits a tile can show: Korean and US stocks whose Reuters code is the one the quote
-// path is built from (BRK.B comes back as "BRKb", many NYSE Arca ETFs as "XXX.K"; the realtime
-// API answers empty for those spellings of the ticker), and the fixed index, futures and
-// exchange-rate symbols.
+// Keeps only hits a tile can show: Korean and US stocks whose Reuters code the quote path can be
+// built from, and the fixed index, futures and exchange-rate symbols. Many NYSE Arca ETFs come
+// back as "SCHD.K", and the realtime API answers empty for the bare ticker, so those are stored
+// by their Reuters code (NYSE and AMEX symbols are used as the code as they are). BRK.B comes back
+// as "BRKb", which a stored (uppercased) symbol cannot spell, and is dropped.
 fn parse_search(body: &Value) -> Result<Vec<SearchHit>, Failure> {
     let items = body
         .get("items")
@@ -428,9 +429,12 @@ fn parse_search(body: &Value) -> Result<Vec<SearchHit>, Failure> {
                 .map(|(_, sym)| *sym)
                 .find(|sym| Ticker { market, symbol: sym.to_string() }.reuters_code() == reuters)
                 .unwrap_or(code);
-            let ticker = Ticker::parse(market.code(), symbol)?;
+            let ticker = [symbol, reuters]
+                .into_iter()
+                .filter_map(|sym| Ticker::parse(market.code(), sym))
+                .find(|t| t.reuters_code() == reuters)?;
             let name = s("name");
-            (ticker.reuters_code() == reuters && !name.is_empty()).then(|| SearchHit {
+            (!name.is_empty()).then(|| SearchHit {
                 market: market.code().to_string(),
                 symbol: ticker.symbol,
                 name: name.to_string(),
@@ -1252,7 +1256,7 @@ mod tests {
     }
 
     // Trimmed from live ac.stock.naver.com/ac?q=...&target=stock,index,marketindicator responses
-    // for "삼성", "엔비디아", "나스닥", "달러", "코스피", "SPY", "BRK" and "WTI" (2026-12-07).
+    // for "삼성", "엔비디아", "나스닥", "달러", "코스피", "SPY", "SCHD", "BRK" and "WTI" (2026-12-07).
     fn search_body() -> Value {
         let item = |code: &str, name: &str, type_code: &str, reuters: &str, category: &str| {
             json!({"code": code, "name": name, "typeCode": type_code, "reutersCode": reuters,
@@ -1265,6 +1269,7 @@ mod tests {
             item("DG", "달러 제너럴", "NYSE", "DG", "stock"),
             item("SPY", "State Street SPDR S&P 500 ETF Trust", "AMEX", "SPY", "stock"),
             item("SPYA", "Twin Oak Endure ETF", "AMEX", "SPYA.K", "stock"),
+            item("SCHD", "Schwab US Dividend Equity ETF", "AMEX", "SCHD.K", "stock"),
             item("BRK B", "버크셔 해서웨이 Class B", "NYSE", "BRKb", "stock"),
             item("IXIC", "나스닥 종합", "WORLD_INDEX", ".IXIC", "index"),
             item("NDX", "나스닥 100", "WORLD_INDEX", ".NDX", "index"),
@@ -1294,6 +1299,9 @@ mod tests {
                 hit("nas", "NVDA", "엔비디아"),
                 hit("nys", "DG", "달러 제너럴"),
                 hit("ams", "SPY", "State Street SPDR S&P 500 ETF Trust"),
+                // NYSE Arca ETFs are stored by Reuters code; the quote API answers empty for "SCHD".
+                hit("ams", "SPYA.K", "Twin Oak Endure ETF"),
+                hit("ams", "SCHD.K", "Schwab US Dividend Equity ETF"),
                 hit("uidx", "IXIC", "나스닥 종합"),
                 hit("ufut", "NQ", "나스닥 100 선물"),
                 hit("energy", "CL", "WTI"),
@@ -1301,6 +1309,10 @@ mod tests {
                 hit("kfut", "FUT", "코스피 200 선물"),
                 hit("fx", "USDKRW", "미국 USD"),
             ]
+        );
+        assert_eq!(
+            Ticker::parse("ams", "SCHD.K").unwrap().url(),
+            (QUOTE_HOST, "/api/realtime/worldstock/stock/SCHD.K".to_string())
         );
         assert_eq!(parse_search(&json!({"query": "zz", "items": []})).unwrap(), vec![]);
         assert!(matches!(parse_search(&json!({"result": []})), Err(Failure::Format(_))));
