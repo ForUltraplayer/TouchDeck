@@ -8,6 +8,8 @@ import type {
   NowPlayingInfo,
   ResolvedDrop,
   RunningStatus,
+  StockSearchHit,
+  StockTileState,
   SystemStats,
   UpdateInfo,
   VolumeState,
@@ -32,6 +34,10 @@ export const api = {
   authorizeDiscord: (clientId: string, clientSecret: string) =>
     invoke<void>("authorize_discord", { clientId, clientSecret }),
   disconnectDiscord: () => invoke<void>("disconnect_discord"),
+  getStockQuotes: (targets: { market: string; symbol: string }[]) =>
+    invoke<Record<string, StockTileState>>("get_stock_quotes", { targets }),
+  // Rejects with a StockErrorKind
+  searchStocks: (query: string) => invoke<StockSearchHit[]>("search_stocks", { query }),
   getVolumeState: () => invoke<VolumeState>("get_volume_state"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   getNowPlaying: () => invoke<NowPlayingInfo | null>("get_now_playing"),
@@ -86,6 +92,11 @@ export const api = {
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyUpdate: (downloadUrl: string) => invoke<void>("apply_update", { downloadUrl }),
 };
+
+// Same key the backend uses for its quote map
+export function stockKey(market: string, symbol: string): string {
+  return `${market.trim().toLowerCase()}:${symbol.trim().toUpperCase()}`;
+}
 
 export function assetUrl(absPath: string | undefined | null): string | null {
   if (!absPath) return null;

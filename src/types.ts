@@ -86,9 +86,56 @@ export type ButtonAction =
     }
   | {
       type: "widget";
-      kind: "clock" | "sys_stats" | "now_playing";
+      kind: "clock" | "sys_stats" | "now_playing" | "stock";
       metrics?: string[];
+      // Stock tiles only
+      market?: StockMarket;
+      symbol?: string;
     };
+
+// kidx: Korean index, kfut: KOSPI 200 futures, uidx: US index, fx: won exchange rate,
+// ufut: US index futures, energy: oil futures, crypto: Upbit KRW market
+export type StockMarket =
+  | "krx"
+  | "nas"
+  | "nys"
+  | "ams"
+  | "kidx"
+  | "kfut"
+  | "uidx"
+  | "fx"
+  | "ufut"
+  | "energy"
+  | "crypto";
+
+export interface StockQuote {
+  name: string;
+  price: number;
+  // Signed change against the previous close
+  change: number;
+  changePct: number;
+  decimals: number;
+  currency: string;
+  // Minutes the source delays the quote by; 0 when realtime
+  delayMinutes: number;
+  // Unix milliseconds of the last successful fetch
+  fetchedAt: number;
+}
+
+// "format": the unofficial quote API answered with a shape the app no longer understands
+export type StockErrorKind = "not_found" | "network" | "api" | "format";
+
+export interface StockSearchHit {
+  market: StockMarket;
+  symbol: string;
+  name: string;
+}
+
+// The last good quote survives later failures; error describes the latest attempt
+export interface StockTileState {
+  quote: StockQuote | null;
+  error: { kind: StockErrorKind; message: string | null } | null;
+}
 
 // The backend never sends the client secret or the tokens, only whether a secret is stored.
 export interface DiscordConfig {

@@ -1,5 +1,6 @@
 mod config;
 mod i18n;
+mod stock;
 mod win_com;
 mod win_discord;
 mod win_focus;
@@ -29,6 +30,7 @@ use win_discord::{DiscordBridge, DiscordCommand, DiscordState};
 use win_focus::RunningStatus;
 use win_hw::SystemStats;
 use win_media::{AudioDeviceInfo, NowPlayingInfo, VolumeState};
+use stock::{ErrorKind as StockErrorKind, SearchHit, StockService, StockTarget, TileState};
 use win_shell::ResolvedDrop;
 
 #[derive(Serialize)]
@@ -266,6 +268,23 @@ fn authorize_discord(
 #[tauri::command]
 fn disconnect_discord(discord: State<'_, DiscordBridge>) -> Result<(), String> {
     discord.send(DiscordCommand::Disconnect)
+}
+
+// Cached quotes only; the stock worker thread does the fetching.
+#[tauri::command]
+fn get_stock_quotes(
+    targets: Vec<StockTarget>,
+    stock: State<'_, StockService>,
+) -> HashMap<String, TileState> {
+    stock.quotes(&targets)
+}
+
+// Network call to the symbol search; the error is the same kind a stock tile shows.
+#[tauri::command]
+async fn search_stocks(query: String) -> Result<Vec<SearchHit>, StockErrorKind> {
+    tauri::async_runtime::spawn_blocking(move || stock::search(&query))
+        .await
+        .unwrap_or(Err(StockErrorKind::Network))
 }
 
 #[tauri::command]
@@ -725,6 +744,7 @@ pub fn run() {
         .setup(|app| {
             let bridge = DiscordBridge::start(app.handle().clone());
             app.manage(bridge);
+            app.manage(StockService::start());
 
             // Loaded before the tray menu is built: this sets the backend language.
             let startup_cfg = load_config();
@@ -871,6 +891,8 @@ pub fn run() {
             get_discord_state,
             authorize_discord,
             disconnect_discord,
+            get_stock_quotes,
+            search_stocks,
             get_volume_state,
             list_audio_devices,
             get_now_playing,

@@ -16,6 +16,7 @@ import {
   SkipForward,
   Square,
   Trash2,
+  TrendingUp,
   Volume1,
   Volume2,
   VolumeX,
@@ -247,6 +248,19 @@ export const PRESET_BUTTONS: PresetDef[] = [
   },
   {
     category: "preset.cat.widget",
+    labelKey: "preset.stock",
+    item: {
+      showLabel: true,
+      fontSize: 13,
+      textColor: "#FFFFFF",
+      bgColor: null,
+      bgOpacity: null,
+      iconPath: null,
+      action: { type: "widget", kind: "stock", market: "krx", symbol: "005930" },
+    },
+  },
+  {
+    category: "preset.cat.widget",
     labelKey: "editor.stepHotkey",
     item: {
       showLabel: true,
@@ -300,6 +314,7 @@ function renderMiniIcon(item: Pick<ButtonItem, "action">, absIcon?: string | nul
   if (a.type === "widget") {
     if (a.kind === "clock") return <Clock size={16} color="#38BDF8" />;
     if (a.kind === "sys_stats") return <Cpu size={16} color="#34D399" />;
+    if (a.kind === "stock") return <TrendingUp size={16} color="#F87171" />;
     return <Music size={16} color="#A78BFA" />;
   }
   if (a.type === "hotkey") return <Keyboard size={16} color="#FBBF24" />;

@@ -169,9 +169,14 @@ pub enum ButtonAction {
         command: String, // "mute" | "deaf" | "disconnect"
     },
     Widget {
-        kind: String, // "clock" | "sys_stats" | "now_playing"
+        kind: String, // "clock" | "sys_stats" | "now_playing" | "stock"
         #[serde(default)]
         metrics: Vec<String>,
+        // Stock tiles only; validated by the stock module, so an unknown value never fails the config.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        market: Option<String>, // "krx" | "nas" | "nys" | "ams"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
     },
 }
 
@@ -398,6 +403,8 @@ impl Default for DeckConfig {
                 action: ButtonAction::Widget {
                     kind: "sys_stats".into(),
                     metrics: vec!["cpu_pct".into(), "ram_pct".into()],
+                    market: None,
+                    symbol: None,
                 },
             },
         );
@@ -417,6 +424,8 @@ impl Default for DeckConfig {
                 action: ButtonAction::Widget {
                     kind: "clock".into(),
                     metrics: Vec::new(),
+                    market: None,
+                    symbol: None,
                 },
             },
         );
@@ -1170,6 +1179,27 @@ mod tests {
         let (reloaded, _) = load_or_recover_config_in(&dir).unwrap();
         assert_eq!(reloaded.discord.access_token, "acc-plain");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stock_widget_fields_round_trip_and_older_widgets_still_load() {
+        let stock = serde_json::json!({
+            "type": "widget", "kind": "stock", "metrics": [], "market": "krx", "symbol": "005930"
+        });
+        let action: ButtonAction = serde_json::from_value(stock.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), stock);
+
+        // A widget saved before the fields existed loads and is written back without them.
+        let clock = serde_json::json!({ "type": "widget", "kind": "clock" });
+        let action: ButtonAction = serde_json::from_value(clock).unwrap();
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            serde_json::json!({ "type": "widget", "kind": "clock", "metrics": [] })
+        );
+
+        // An unknown market is kept as text and never fails the config.
+        let odd = serde_json::json!({ "type": "widget", "kind": "stock", "market": "xyz", "symbol": "?" });
+        assert!(serde_json::from_value::<ButtonAction>(odd).is_ok());
     }
 
     #[test]

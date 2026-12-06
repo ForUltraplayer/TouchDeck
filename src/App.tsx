@@ -15,7 +15,7 @@ import {
   Trash2,
   Unlock,
 } from "lucide-react";
-import { api, assetUrl, hexToRgba } from "./api";
+import { api, assetUrl, hexToRgba, stockKey } from "./api";
 import { ButtonDock } from "./components/ButtonDock";
 import { ButtonEditorModal } from "./components/ButtonEditorModal";
 import { ButtonTile } from "./components/ButtonTile";
@@ -30,6 +30,7 @@ import type {
   Language,
   NowPlayingInfo,
   RunningStatus,
+  StockTileState,
   SystemStats,
   UpdateInfo,
   VolumeState,
@@ -81,6 +82,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const [discordState, setDiscordState] = useState<DiscordState | null>(null);
   const [nowPlaying, setNowPlaying] = useState<NowPlayingInfo | null>(null);
   const [systemStats, setSystemStats] = useState<SystemStats | null>(null);
+  const [stockQuotes, setStockQuotes] = useState<Record<string, StockTileState>>({});
   const [runningStatus, setRunningStatus] = useState<RunningStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [clockText, setClockText] = useState(() => formatClock(language));
@@ -99,6 +101,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const volPollInFlightRef = useRef(false);
   const runningInFlightRef = useRef(false);
   const mediaInFlightRef = useRef(false);
+  const stockInFlightRef = useRef(false);
   const requestedAssetsRef = useRef(new Set<string>());
   const wantNoActivateRef = useRef(true);
   const slotDragPendingRef = useRef<{
@@ -263,6 +266,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       const items = Object.values(page.slots);
 
       const procs: string[] = [];
+      const stockTargets = new Map<string, { market: string; symbol: string }>();
       let needMedia = false;
       let needStats = false;
       let needTemp = false;
@@ -279,6 +283,10 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           needMedia = true;
         } else if (b.action.type === "widget") {
           if (b.action.kind === "now_playing") needMedia = true;
+          if (b.action.kind === "stock" && b.action.market && b.action.symbol) {
+            const target = { market: b.action.market, symbol: b.action.symbol };
+            stockTargets.set(stockKey(target.market, target.symbol), target);
+          }
           if (b.action.kind === "sys_stats") {
             needStats = true;
             if (b.action.metrics?.includes("cpu_temp")) needTemp = true;
@@ -348,6 +356,19 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           .catch(() => {})
           .finally(() => {
             mediaInFlightRef.current = false;
+          });
+      }
+      // The backend fetches each symbol once on its own schedule; this only reads its cache
+      if (stockTargets.size > 0 && !stockInFlightRef.current) {
+        stockInFlightRef.current = true;
+        api
+          .getStockQuotes(Array.from(stockTargets.values()))
+          .then((next) =>
+            setStockQuotes((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+          )
+          .catch(() => {})
+          .finally(() => {
+            stockInFlightRef.current = false;
           });
       }
       if (needStats && !statsInFlightRef.current) {
@@ -1321,6 +1342,13 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
                   ""
                 ).toLowerCase();
               }
+              const stockState =
+                item?.action.type === "widget" &&
+                item.action.kind === "stock" &&
+                item.action.market &&
+                item.action.symbol
+                  ? stockQuotes[stockKey(item.action.market, item.action.symbol)]
+                  : undefined;
               const isRunning = procKey !== "" && runningSet.has(procKey);
               const isForeground = procKey !== "" && fgProc === procKey;
 
@@ -1345,6 +1373,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
                   discordState={discordState}
                   nowPlaying={nowPlaying}
                   systemStats={systemStats}
+                  stockState={stockState}
                   clockText={clockText}
                   onExecute={handleExecute}
                   onVolumeStep={handleVolumeStep}

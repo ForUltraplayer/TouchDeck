@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import StockSymbolSearch, { FIXED_STOCK_SYMBOLS, isFixedMarket, MARKET_LABEL_KEYS } from "./StockSymbolSearch";
 import { LANGUAGES, translate, useI18n, type TKey } from "../i18n";
 import type {
   AudioDeviceInfo,
@@ -19,6 +20,7 @@ import type {
   ButtonItem,
   DeckPage,
   MultiStep,
+  StockMarket,
 } from "../types";
 
 interface Props {
@@ -798,8 +800,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
                 <select
                   value={item.action.kind}
                   onChange={(e) => {
-                    const nextKind = e.target.value as "clock" | "sys_stats" | "now_playing";
-                    const curMetrics = (item.action as Extract<ButtonAction, { type: "widget" }>).metrics;
+                    const nextKind = e.target.value as "clock" | "sys_stats" | "now_playing" | "stock";
+                    const cur = item.action as Extract<ButtonAction, { type: "widget" }>;
+                    const curMetrics = cur.metrics;
                     setItem({
                       ...item,
                       action: {
@@ -811,6 +814,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
                               ? curMetrics
                               : ["cpu_pct", "ram_pct"]
                             : curMetrics,
+                        ...(nextKind === "stock"
+                          ? { market: cur.market ?? "krx", symbol: cur.symbol ?? "005930" }
+                          : {}),
                       },
                     });
                   }}
@@ -818,8 +824,82 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   <option value="clock">{t("editor.widgetClock")}</option>
                   <option value="sys_stats">{t("editor.widgetSysStats")}</option>
                   <option value="now_playing">{t("editor.widgetNowPlaying")}</option>
+                  <option value="stock">{t("editor.widgetStock")}</option>
                 </select>
               </div>
+              {item.action.kind === "stock" && (() => {
+                const act = item.action;
+                const market = act.market ?? "krx";
+                const fixedChoices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === market);
+                return (
+                  <>
+                    <StockSymbolSearch
+                      onPick={(nextMarket, symbol) =>
+                        setItem({ ...item, action: { ...act, market: nextMarket, symbol } })
+                      }
+                    />
+                    <div className="field-row two-col">
+                      <div>
+                        <label>{t("editor.stockMarket")}</label>
+                        <select
+                          value={market}
+                          onChange={(e) => {
+                            const nextMarket = e.target.value as StockMarket;
+                            // Index, futures and exchange-rate markets only take their listed
+                            // symbols; a stock code does not carry over between the two kinds.
+                            const choices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === nextMarket);
+                            const symbol =
+                              choices.length > 0
+                                ? choices.some((f) => f.symbol === act.symbol)
+                                  ? act.symbol
+                                  : choices[0].symbol
+                                : isFixedMarket(market)
+                                  ? ""
+                                  : act.symbol;
+                            setItem({ ...item, action: { ...act, market: nextMarket, symbol } });
+                          }}
+                        >
+                          {(Object.keys(MARKET_LABEL_KEYS) as StockMarket[]).map((m) => (
+                            <option key={m} value={m}>
+                              {t(MARKET_LABEL_KEYS[m])}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label>{t("editor.stockSymbol")}</label>
+                        {fixedChoices.length > 0 ? (
+                          <select
+                            value={act.symbol ?? ""}
+                            onChange={(e) =>
+                              setItem({ ...item, action: { ...act, symbol: e.target.value } })
+                            }
+                          >
+                            {fixedChoices.map((f) => (
+                              <option key={f.symbol} value={f.symbol}>
+                                {t(f.labelKey)}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={act.symbol ?? ""}
+                            placeholder={market === "krx" ? "005930" : "AAPL"}
+                            onChange={(e) =>
+                              setItem({
+                                ...item,
+                                action: { ...act, symbol: e.target.value.toUpperCase() },
+                              })
+                            }
+                          />
+                        )}
+                      </div>
+                    </div>
+                    <div className="hint-text">{t("editor.stockHint")}</div>
+                  </>
+                );
+              })()}
               {item.action.kind === "sys_stats" && (() => {
                 const selected =
                   item.action.metrics && item.action.metrics.length > 0

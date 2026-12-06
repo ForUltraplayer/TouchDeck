@@ -29,6 +29,7 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - **Media control & now playing (SMTC)**: play/pause, next/previous track, stop, and the title of the track currently playing
   - **Hotkey recording & multi-actions**: a key-combination recorder and multi-step sequences with delays
   - **Info tiles**: live clock, a **configurable hardware monitor (CPU usage/clock/temperature, RAM, GPU usage/temperature/clock/VRAM)**, and a now-playing widget
+  - **Stock quote tiles**: show the current price and the change against the previous close for Korean (KRX) and US (NASDAQ / NYSE / NYSE American) stocks, major indices and futures, won exchange rates, WTI crude oil, Bitcoin and Ethereum, with no brokerage account or key. See [details below](#stock-quote-tiles).
   - **Multiple pages**: swipe left and right by touch or mouse, page buttons, copy or move buttons between pages
 - **Design & layout customization**
   - Columns and rows (`2×1` to `10×8`), slot size (`76px` to `180px`), gap, corner radius, font size scaled to slot size, and rounded icon masking
@@ -41,6 +42,28 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - Corrects off-screen positions when the multi-monitor layout changes, and offers a guard against `Win+D` (show desktop).
   - Put a `data/` folder (or `portable.flag`) next to the executable to run in portable mode: copy the folder to another PC and the same settings and icons come along. Discord integration data, however, is encrypted for the current Windows user (DPAPI), so Discord has to be authorized again on another PC or account.
   - Can register or unregister itself as a Windows startup program.
+
+---
+
+## Stock quote tiles
+
+> **Bitcoin and Ethereum come from Upbit's official public API (no key); every other quote comes from Naver Finance's unofficial API.** The Naver API is not official, so it may stop or change format without notice; the tile then shows `Quote format changed` or `Quote server error`.
+
+- Take the **Stock quote** tile out of the preset drawer, or change an info tile's type to **Stock / index / FX / crypto quote**, and pick the symbol. Type at least 2 characters of a name or ticker (e.g. `Samsung` in Korean, `NVDA`, `AAPL`) into **Search** and pick a result, or set the market and symbol by hand: a 6-digit code for Korean stocks (e.g. `005930`), or the exchange and ticker for US stocks (e.g. NASDAQ `AAPL`).
+- Search only lists symbols a tile can show. Some US symbols whose Naver code differs from the ticker (e.g. `BRK.B`, NYSE Arca ETFs with a `.K` suffix) are left out.
+- Indices, futures, exchange rates and crypto are picked from the **Index / futures / FX / crypto** list: KOSPI, KOSDAQ, KOSPI 200 futures (nearest month), NASDAQ Composite, S&P 500, Dow Jones, USD/KRW, JPY/KRW (per 100 yen), Nasdaq 100 futures, WTI crude oil, Bitcoin and Ethereum. Searching for other coins is not supported.
+- Exchange rates are Hana Bank's posted rates. Indices and futures are shown in points (pt), exchange rates and crypto in won, and WTI in dollars per barrel ($/bbl).
+- Nasdaq 100 futures and WTI are 10-minute delayed quotes on Naver, and the tile says `10 min delayed`.
+- The daily change of crypto is against Upbit's reference price at 00:00 UTC (09:00 KST).
+- Quotes are refreshed every 10 seconds during market hours and every 30 minutes outside them. Market hours are the following, plus 10 minutes to pick up the closing price; market holidays are not detected.
+  - Korean stocks and indices 09:00-15:30, KOSPI 200 futures 08:45-15:45 (the night session counts as closed), exchange rates 09:00 to 02:00 the next day (KST)
+  - US stocks and indices, regular session 09:30-16:00 US Eastern
+  - Nasdaq 100 futures and WTI, Sunday 17:00 to Friday 16:00 US Central, with a daily break 16:00-17:00
+  - Crypto counts as always open and is fetched every 10 seconds (within Upbit's limit of 10 requests per second per IP; both coins in one request)
+  - Korean and US stocks, indices, KOSPI 200 futures and exchange rates count as open on weekdays only
+- After consecutive failures the retry interval starts at 15 seconds and doubles up to 10 minutes (30 minutes for an unknown symbol).
+- Several tiles with the same symbol share one request, only tiles on the current page are fetched, and fetching stops while the window is hidden in the tray.
+- A tile shows the name, current price, change and change rate (up in red, down in blue, as in Korean markets) and the time of the last successful fetch. When a fetch fails, the last good value stays and the tile tells apart `Symbol not found`, `Network error`, `Quote server error` and `Quote format changed`.
 
 ---
 
@@ -110,5 +133,6 @@ TouchDeck/
     ├── win_focus.rs            # Window restore and foreground activation, Explorer de-duplication
     ├── win_media.rs            # Core Audio volume control, media keys, hotkeys
     ├── win_window.rs           # Startup shortcut management
+    ├── stock.rs                # Stock, index, FX and crypto quotes (Naver Finance, Upbit), symbol search and fetch schedule
     └── lib.rs                  # Tauri commands and system tray
 ```

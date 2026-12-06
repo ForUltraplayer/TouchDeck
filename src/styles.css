@@ -458,6 +458,65 @@ body,
   font-weight: 700;
 }
 
+.widget-stock-change {
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.widget-stock-error {
+  color: #fbbf24;
+}
+
+.widget-stock-unit {
+  font-size: 0.5em;
+  font-weight: 600;
+  margin-left: 0.2em;
+  color: #94a3b8;
+}
+
+.stock-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.stock-search-hit {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #f1f5f9;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.stock-search-hit:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.stock-search-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stock-search-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
 .widget-track {
   font-size: 11px;
   font-weight: 600;

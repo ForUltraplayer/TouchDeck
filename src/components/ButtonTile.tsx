@@ -20,16 +20,19 @@ import {
   SkipBack,
   SkipForward,
   Square,
+  TrendingUp,
   Volume1,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { assetUrl, hexToRgba } from "../api";
-import { useI18n } from "../i18n";
+import { useI18n, type TKey } from "../i18n";
 import type {
   ButtonItem,
   DiscordState,
   NowPlayingInfo,
+  StockErrorKind,
+  StockTileState,
   SystemStats,
   ThemeConfig,
   VolumeState,
@@ -52,6 +55,7 @@ interface Props {
   discordState: DiscordState | null;
   nowPlaying: NowPlayingInfo | null;
   systemStats: SystemStats | null;
+  stockState?: StockTileState;
   clockText: { time: string; date: string };
   onExecute: (item: ButtonItem) => void;
   onVolumeStep: (command: "up" | "down", step: number) => void;
@@ -59,6 +63,17 @@ interface Props {
   onContextMenu: (slotIndex: number, e: React.MouseEvent) => void;
   onStartSlotDrag: (slotIndex: number, e: React.PointerEvent) => void;
 }
+
+const STOCK_ERROR_KEYS: Record<StockErrorKind, TKey> = {
+  not_found: "tile.stockNotFound",
+  network: "tile.stockNetwork",
+  api: "tile.stockApi",
+  format: "tile.stockFormat",
+};
+
+// Korean market convention: up is red, down is blue
+const STOCK_UP = "#F87171";
+const STOCK_DOWN = "#60A5FA";
 
 function renderFallbackIcon(
   item: ButtonItem,
@@ -132,6 +147,7 @@ function renderFallbackIcon(
     case "widget":
       if (act.kind === "clock") return <Clock size={size * 0.8} strokeWidth={1.8} color="#38BDF8" />;
       if (act.kind === "sys_stats") return <Cpu size={size * 0.8} strokeWidth={1.8} color="#34D399" />;
+      if (act.kind === "stock") return <TrendingUp size={size * 0.8} strokeWidth={1.8} color={STOCK_UP} />;
       return <Music size={size * 0.8} strokeWidth={1.8} color="#A78BFA" />;
     default:
       return <AppWindow size={size} strokeWidth={1.8} color="#CBD5E1" />;
@@ -155,6 +171,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
   discordState,
   nowPlaying,
   systemStats,
+  stockState,
   clockText,
   onExecute,
   onVolumeStep,
@@ -162,7 +179,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
   onContextMenu,
   onStartSlotDrag,
 }) => {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const volHoldRef = useRef<{
     holdTimer: number | null;
     repeatTimer: number | null;
@@ -299,6 +316,8 @@ export const ButtonTile: React.FC<Props> = React.memo(({
       title={
         item.action.type === "media" && nowPlaying
           ? `${item.label} — ${nowPlaying.title}${nowPlaying.artist ? ` (${nowPlaying.artist})` : ""}`
+          : stockState?.error?.message
+          ? `${item.label} — ${stockState.error.message}`
           : item.label
       }
     >
@@ -432,6 +451,67 @@ export const ButtonTile: React.FC<Props> = React.memo(({
                   </div>
                 ))}
               </div>
+            );
+          })()}
+          {item.action.kind === "stock" && (() => {
+            const quote = stockState?.quote ?? null;
+            const error = stockState?.error ?? null;
+            const dir = quote ? Math.sign(quote.change) : 0;
+            const fmt = (v: number, decimals: number) =>
+              v.toLocaleString(language, {
+                minimumFractionDigits: Math.min(2, decimals),
+                maximumFractionDigits: decimals,
+              });
+            const fetched = quote
+              ? new Date(quote.fetchedAt).toLocaleTimeString(language, {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })
+              : null;
+            const status = error ? t(STOCK_ERROR_KEYS[error.kind]) : fetched ? null : t("tile.stockLoading");
+            // Stocks show no unit as before; exchange rates and crypto are in won, indices and index
+            // futures in points, oil in dollars per barrel.
+            const market = item.action.market;
+            const unit =
+              market === "fx" || market === "crypto"
+                ? t("tile.unitWon")
+                : market === "kidx" || market === "kfut" || market === "uidx" || market === "ufut"
+                  ? "pt"
+                  : market === "energy"
+                    ? "$/bbl"
+                    : null;
+            const delay = quote && quote.delayMinutes > 0 ? t("tile.delayed", { n: quote.delayMinutes }) : null;
+            const priceText = quote ? fmt(quote.price, quote.decimals) : "--";
+            // Long prices (Bitcoin in won: "64,174,000") shrink to stay on one line.
+            const priceScale = Math.min(1, 8 / priceText.length);
+            return (
+              <>
+                <div className="widget-track">{quote?.name ?? item.action.symbol ?? "--"}</div>
+                <div
+                  className="widget-main"
+                  style={{
+                    fontSize: Math.round(cellSize * 0.16 * priceScale),
+                    color: quote ? undefined : "#94A3B8",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {priceText}
+                  {quote && unit && <span className="widget-stock-unit">{unit}</span>}
+                </div>
+                {quote && (
+                  <div
+                    className="widget-stock-change"
+                    style={{ color: dir > 0 ? STOCK_UP : dir < 0 ? STOCK_DOWN : "#CBD5E1" }}
+                  >
+                    {dir > 0 ? "▲" : dir < 0 ? "▼" : "-"} {fmt(Math.abs(quote.change), quote.decimals)} (
+                    {quote.changePct > 0 ? "+" : ""}
+                    {quote.changePct.toFixed(2)}%)
+                  </div>
+                )}
+                <div className={`widget-sub ${error ? "widget-stock-error" : ""}`}>
+                  {[fetched, delay, status].filter(Boolean).join(" · ")}
+                </div>
+              </>
             );
           })()}
           {item.action.kind === "now_playing" && (
