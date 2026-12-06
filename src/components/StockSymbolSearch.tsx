@@ -61,6 +61,9 @@ export default function StockSymbolSearch({ onPick }: Props) {
   const [hits, setHits] = useState<StockSearchHit[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<StockErrorKind | null>(null);
+  // Highlighted result: the one Enter picks.
+  const [active, setActive] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
   // Responses that arrive after a newer keystroke are dropped.
   const seqRef = useRef(0);
 
@@ -78,7 +81,9 @@ export default function StockSymbolSearch({ onPick }: Props) {
       api
         .searchStocks(q)
         .then((result) => {
-          if (seq === seqRef.current) setHits(result);
+          if (seq !== seqRef.current) return;
+          setHits(result);
+          setActive(0);
         })
         .catch((kind: StockErrorKind) => {
           if (seq !== seqRef.current) return;
@@ -98,13 +103,23 @@ export default function StockSymbolSearch({ onPick }: Props) {
     setQuery("");
   };
 
+  const shown = loading ? null : hits;
+
+  // Arrow keys only; following the pointer this way would scroll the list under it.
+  const moveActive = (index: number) => {
+    setActive(index);
+    listRef.current?.children[index]?.scrollIntoView({ block: "nearest" });
+  };
+
   const status = loading
     ? t("editor.stockSearching")
     : error
       ? t(ERROR_KEYS[error])
       : hits && hits.length === 0
         ? t("editor.stockNoResults")
-        : null;
+        : shown && shown.length > 0
+          ? t("editor.stockSearchPickHint")
+          : null;
 
   return (
     <>
@@ -116,7 +131,9 @@ export default function StockSymbolSearch({ onPick }: Props) {
             value={query}
             placeholder={t("editor.stockSearchPlaceholder")}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => onSearchKeyDown(e, loading ? null : hits, (h) => pick(h.market, h.symbol))}
+            onKeyDown={(e) =>
+              onSearchKeyDown(e, shown, active, { move: moveActive, pick: (h) => pick(h.market, h.symbol) })
+            }
           />
         </div>
         <div>
@@ -138,13 +155,14 @@ export default function StockSymbolSearch({ onPick }: Props) {
         </div>
       </div>
       {status && <div className="hint-text">{status}</div>}
-      {!loading && hits && hits.length > 0 && (
-        <div className="stock-search-results">
-          {hits.map((h) => (
+      {shown && shown.length > 0 && (
+        <div className="stock-search-results" ref={listRef}>
+          {shown.map((h, i) => (
             <button
               key={`${h.market}:${h.symbol}`}
               type="button"
-              className="stock-search-hit"
+              className={`stock-search-hit${i === active ? " stock-search-hit-active" : ""}`}
+              onMouseEnter={() => setActive(i)}
               onClick={() => pick(h.market, h.symbol)}
             >
               <span className="stock-search-name">{h.name}</span>

@@ -484,6 +484,9 @@ body,
   gap: 4px;
   max-height: 180px;
   overflow-y: auto;
+  /* A scroll container's min-height is 0, so the scrolling .modal-body column squeezed the list to
+     nothing whenever the editor was taller than the window. */
+  flex-shrink: 0;
 }
 
 .stock-search-hit {
@@ -503,6 +506,12 @@ body,
 
 .stock-search-hit:hover {
   background: rgba(255, 255, 255, 0.1);
+}
+
+/* The row Enter picks; follows the arrow keys and the pointer. */
+.stock-search-hit-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
 }
 
 .stock-search-name {
