@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Ban,
   Clock,
   Cpu,
   HeadphoneOff,
@@ -313,12 +314,13 @@ function renderMiniIcon(item: Pick<ButtonItem, "action">, absIcon?: string | nul
   }
   if (a.type === "widget") {
     if (a.kind === "clock") return <Clock size={16} color="#38BDF8" />;
-    if (a.kind === "sys_stats") return <Cpu size={16} color="#34D399" />;
+    if (a.kind === "sys_stats" || a.kind === "data") return <Cpu size={16} color="#34D399" />;
     if (a.kind === "stock") return <TrendingUp size={16} color="#F87171" />;
     return <Music size={16} color="#A78BFA" />;
   }
   if (a.type === "hotkey") return <Keyboard size={16} color="#FBBF24" />;
   if (a.type === "multi") return <Layers size={16} color="#F472B6" />;
+  if (a.type === "unsupported") return <Ban size={16} color="#64748B" />;
   return <Plus size={16} color="#94A3B8" />;
 }
 

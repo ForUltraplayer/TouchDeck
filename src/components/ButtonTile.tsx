@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef } from "react";
 import {
   AppWindow,
   ArrowRightCircle,
+  Ban,
   Clock,
   Cpu,
   Folder,
@@ -26,6 +27,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { assetUrl, hexToRgba } from "../api";
+import { DataTileBody } from "./DataTileBody";
+import type { DataValueState } from "../dataTile";
 import { useI18n, type TKey } from "../i18n";
 import type {
   ButtonItem,
@@ -57,6 +60,8 @@ interface Props {
   nowPlaying: NowPlayingInfo | null;
   systemStats: SystemStats | null;
   stockState?: StockTileState;
+  // Data tiles only: backend values keyed by dataKey(url, pointer)
+  dataValues?: Record<string, DataValueState>;
   clockText: { time: string; date: string };
   onExecute: (item: ButtonItem) => void;
   onVolumeStep: (command: "up" | "down", step: number) => void;
@@ -77,6 +82,7 @@ const SESSION_KEYS: Record<NonNullable<StockQuote["session"]>, TKey> = {
   overnight: "tile.sessionOvernight",
   pre: "tile.sessionPre",
   after: "tile.sessionAfter",
+  extended: "tile.sessionExtended",
 };
 
 const STOCK_UP = "#F87171";
@@ -151,9 +157,11 @@ function renderFallbackIcon(
       return <ArrowRightCircle size={size} strokeWidth={1.8} color="#38BDF8" />;
     case "multi":
       return <Layers size={size} strokeWidth={1.8} color="#F472B6" />;
+    case "unsupported":
+      return <Ban size={size * 0.8} strokeWidth={1.8} color="#64748B" />;
     case "widget":
       if (act.kind === "clock") return <Clock size={size * 0.8} strokeWidth={1.8} color="#38BDF8" />;
-      if (act.kind === "sys_stats") return <Cpu size={size * 0.8} strokeWidth={1.8} color="#34D399" />;
+      if (act.kind === "sys_stats" || act.kind === "data") return <Cpu size={size * 0.8} strokeWidth={1.8} color="#34D399" />;
       if (act.kind === "stock") return <TrendingUp size={size * 0.8} strokeWidth={1.8} color={STOCK_UP} />;
       return <Music size={size * 0.8} strokeWidth={1.8} color="#A78BFA" />;
     default:
@@ -179,6 +187,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
   nowPlaying,
   systemStats,
   stockState,
+  dataValues,
   clockText,
   onExecute,
   onVolumeStep,
@@ -325,6 +334,8 @@ export const ButtonTile: React.FC<Props> = React.memo(({
           ? `${item.label} — ${nowPlaying.title}${nowPlaying.artist ? ` (${nowPlaying.artist})` : ""}`
           : stockState?.error?.message
           ? `${item.label} — ${stockState.error.message}`
+          : item.action.type === "unsupported"
+          ? `${item.label} — ${t("tile.unsupported")}`
           : item.label
       }
     >
@@ -343,6 +354,10 @@ export const ButtonTile: React.FC<Props> = React.memo(({
       )}
 
       {item.badge && <span className="corner-badge">{item.badge}</span>}
+
+      {item.action.type === "unsupported" && (
+        <span className="vol-badge tile-unsupported-badge">{t("tile.unsupportedBadge")}</span>
+      )}
 
       {item.action.type === "volume" && volumeState && (
         item.action.target === "mic" ? (
@@ -409,12 +424,9 @@ export const ButtonTile: React.FC<Props> = React.memo(({
                         : "--",
                     c: "#60A5FA",
                   };
+                // Read by data tiles from 0.3.6; an old selection points there.
                 case "cpu_temp":
-                  return {
-                    k: "C.TMP",
-                    v: systemStats?.cpuTempC != null ? `${systemStats.cpuTempC}°C` : "--",
-                    c: tempColor(systemStats?.cpuTempC),
-                  };
+                  return { k: "C.TMP", v: t("tile.cpuTempMoved"), c: "#94A3B8" };
                 case "ram_pct":
                   return { k: "RAM", v: systemStats ? `${systemStats.memPercent}%` : "--", c: "#34D399" };
                 case "gpu_pct":
@@ -522,6 +534,9 @@ export const ButtonTile: React.FC<Props> = React.memo(({
               </>
             );
           })()}
+          {item.action.kind === "data" && (
+            <DataTileBody action={item.action} values={dataValues} textColor={item.textColor || "#FFFFFF"} />
+          )}
           {item.action.kind === "now_playing" && (
             <>
               <Music size={Math.round(cellSize * 0.22)} color={nowPlaying?.playing ? "#34D399" : "#94A3B8"} />

@@ -1,8 +1,11 @@
 mod config;
+mod data;
 mod i18n;
+mod net;
 mod stock;
 mod win_com;
 mod win_discord;
+mod win_firewall;
 mod win_focus;
 mod win_hw;
 mod win_media;
@@ -15,6 +18,7 @@ use config::{
     resolve_asset_path, save_config_from_ui, set_autostart_preference, ButtonAction, ButtonItem,
     DeckConfig,
 };
+use data::{CredentialInfo, DataService, DataTarget, DataValue, SourceDef, SourceProbe};
 use i18n::{detail, t, Text};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -234,6 +238,11 @@ fn execute_single_action(
             volume: None,
             message: None,
         }),
+        // A tile from a newer version: shown, never run
+        ButtonAction::Unsupported(_) => Ok(ExecuteResult {
+            volume: None,
+            message: None,
+        }),
     }
 }
 
@@ -287,6 +296,86 @@ async fn search_stocks(query: String) -> Result<Vec<SearchHit>, StockErrorKind> 
         .unwrap_or(Err(StockErrorKind::Network))
 }
 
+// Cached values only; the data worker thread does the fetching.
+#[tauri::command]
+fn get_data_values(targets: Vec<DataTarget>, data: State<'_, DataService>) -> Vec<DataValue> {
+    data.values(&targets)
+}
+
+#[tauri::command]
+fn get_data_sources() -> Vec<SourceDef> {
+    data::sources().to_vec()
+}
+
+#[tauri::command]
+async fn probe_data_source(
+    source: String,
+    base_url: String,
+    data: State<'_, DataService>,
+) -> Result<SourceProbe, String> {
+    let svc = data.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || svc.probe_source(&source, &base_url))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_data_url(
+    url: String,
+    pointer: String,
+    source: Option<String>,
+    data: State<'_, DataService>,
+) -> Result<DataValue, String> {
+    let svc = data.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || svc.test_url(&url, &pointer, source.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_data_credentials(data: State<'_, DataService>) -> Vec<CredentialInfo> {
+    data.credentials()
+}
+
+#[tauri::command]
+async fn set_data_credentials(
+    port: u16,
+    username: String,
+    password: String,
+    data: State<'_, DataService>,
+) -> Result<(), String> {
+    let svc = data.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || svc.set_credentials(port, &username, &password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_firewall_status(port: u16) -> Result<win_firewall::FirewallStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || win_firewall::status(port))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// Both wait on the UAC prompt and netsh, so they run off the main thread like the reads.
+#[tauri::command]
+async fn set_firewall_block(
+    window: tauri::WebviewWindow,
+    port: u16,
+    blocked: bool,
+) -> Result<(), String> {
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || {
+        if blocked {
+            win_firewall::block(port, owner)
+        } else {
+            win_firewall::unblock(port, owner)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn check_update() -> Result<win_updater::UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(win_updater::check_for_update)
@@ -326,9 +415,8 @@ async fn get_now_playing() -> Option<NowPlayingInfo> {
 }
 
 #[tauri::command]
-async fn get_system_stats(include_temp: Option<bool>) -> Result<SystemStats, String> {
-    let want_temp = include_temp.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || win_hw::get_system_stats(want_temp))
+async fn get_system_stats() -> Result<SystemStats, String> {
+    tauri::async_runtime::spawn_blocking(win_hw::get_system_stats)
         .await
         .map_err(|e| e.to_string())
 }
@@ -462,11 +550,13 @@ fn enable_portable_mode_sync() -> Result<String, String> {
             std::fs::copy(current.join("config.json"), target.join("config.json"))
                 .map_err(|e| detail(Text::ConfigCopyFailed, e))?;
         }
-        // Same Windows user on the same PC, so the encrypted Discord secrets stay readable.
-        let secrets = current.join(config::DISCORD_SECRETS_FILE);
-        if secrets.exists() {
-            std::fs::copy(&secrets, target.join(config::DISCORD_SECRETS_FILE))
-                .map_err(|e| detail(Text::ConfigCopyFailed, e))?;
+        // Same Windows user on the same PC, so the encrypted secrets stay readable.
+        for name in [config::DISCORD_SECRETS_FILE, data::DATA_SECRETS_FILE] {
+            let secrets = current.join(name);
+            if secrets.exists() {
+                std::fs::copy(&secrets, target.join(name))
+                    .map_err(|e| detail(Text::ConfigCopyFailed, e))?;
+            }
         }
         if let Ok(entries) = std::fs::read_dir(current.join("assets")) {
             for entry in entries.flatten() {
@@ -635,11 +725,12 @@ async fn export_config_file(
 async fn import_config_file(app: AppHandle, path: String) -> Result<DeckConfig, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let cfg: DeckConfig = serde_json::from_str(&text)
+        let mut cfg: DeckConfig = serde_json::from_str(&text)
             .map_err(|e| detail(Text::InvalidConfigJson, e))?;
         if cfg.pages.is_empty() {
             return Err(t(Text::ConfigHasNoPages).into());
         }
+        config::unconfirm_data_tiles(&mut cfg);
         let saved = import_config_with_backup(move |_| cfg)?;
         refresh_tray_labels(&app);
         Ok(saved)
@@ -745,6 +836,7 @@ pub fn run() {
             let bridge = DiscordBridge::start(app.handle().clone());
             app.manage(bridge);
             app.manage(StockService::start());
+            app.manage(DataService::start());
 
             // Loaded before the tray menu is built: this sets the backend language.
             let startup_cfg = load_config();
@@ -893,6 +985,14 @@ pub fn run() {
             disconnect_discord,
             get_stock_quotes,
             search_stocks,
+            get_data_values,
+            get_data_sources,
+            probe_data_source,
+            test_data_url,
+            get_data_credentials,
+            set_data_credentials,
+            get_firewall_status,
+            set_firewall_block,
             get_volume_state,
             list_audio_devices,
             get_now_playing,

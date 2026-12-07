@@ -9,13 +9,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::HSTRING;
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-};
+
+use crate::net::{self, NetError};
 
 // Unofficial endpoints behind finance.naver.com; they may change or stop without notice, which
 // is why a body that no longer parses is reported as its own error kind.
@@ -37,6 +32,8 @@ const REQUEST_GAP: Duration = Duration::from_millis(150);
 // The UI polls every 2.5 s while visible; a symbol no longer asked for stops being fetched.
 const WATCH_TTL: Duration = Duration::from_secs(20);
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
+// How long an extended-session price may stay after its block went missing (keep_extended).
+const KEEP_EXTENDED_FOR_MICROS: i64 = 12 * 3600 * 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Market {
@@ -195,18 +192,36 @@ pub struct Quote {
     pub session: Option<Session>,
     /// Unix milliseconds of the successful fetch.
     pub fetched_at: u64,
+    /// Unix microseconds of the trade the price comes from (localTradedAt of the block for an
+    /// extended-session price, of the top level otherwise), when the source gives it.
+    #[serde(skip)]
+    pub traded_at: Option<i64>,
+    /// The response carried no extended-session block at all (null or absent).
+    #[serde(skip)]
+    pub block_missing: bool,
+    /// Top-level marketStatus was OPEN (the regular session, or the KRX break during the NXT
+    /// after-market).
+    #[serde(skip)]
+    pub regular_open: bool,
+    /// Top-level marketStatus was CLOSE: the trading day is over, and the top-level time is the
+    /// session end (20:00 KST, 16:00 ET in live responses), not the time of the response.
+    #[serde(skip)]
+    pub regular_closed: bool,
 }
 
 /// Session outside the regular one that the price comes from: NXT (Nextrade) pre-market
 /// (08:00-08:50; its last price stays until the KRX session opens) and after-market (15:30-20:00)
 /// of a Korean stock, or the overnight (21:00-04:00 ET, daytime in Korea), pre-market
-/// (04:00-09:30 ET) and after-market (16:00-20:00 ET) of a US stock.
+/// (04:00-09:30 ET) and after-market (16:00-20:00 ET) of a US stock. Extended is a session
+/// value Naver may add later (Nasdaq's 23-hour trading, say): its price is still shown, with a
+/// neutral label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Session {
     Overnight,
     Pre,
     After,
+    Extended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -352,14 +367,20 @@ fn parse_quote(body: &Value) -> Result<RawQuote, Failure> {
 // follows the response, so from 08:50 to 09:00 the block's frozen 08:50 price stays (live 08:52).
 // The domestic block's time also follows the response while its session trades.
 // Without both times the fallback is marketStatus: an after-market block is taken whatever it
-// says, a pre-market or overnight block only while it is not OPEN.
+// says, any other block only while it is not OPEN. REGULAR_MARKET (the NXT main market) is never
+// taken; a session value this code does not know is taken as Extended under the same rules, and a
+// marketStatus other than OPEN counts as not open, so neither drops the quote. The times carry
+// their UTC offset, so comparing them holds across midnight and across ET and KST dates.
 // US stocks carry the same block: live 2026-12-07 13:00-13:25 KST, OVERNIGHT / OPEN with realtime
 // trades (delayTime 0) while marketStatus was CLOSE and the top level held Friday's close; the
 // change is against that close. Their pre- and after-market are assumed to differ only in
 // tradingSessionType, as in Naver's web front end; the polling host leaves out the `...Raw`
 // fields the stock/basic host adds.
+fn traded_at(v: &Value) -> Option<i64> {
+    v.get("localTradedAt").and_then(Value::as_str).and_then(iso_micros)
+}
+
 fn apply_over_market(body: &Value, raw: RawQuote) -> RawQuote {
-    let traded_at = |v: &Value| v.get("localTradedAt").and_then(Value::as_str).and_then(iso_micros);
     let top = body.pointer("/datas/0").filter(|d| d.is_object());
     let regular_open = top.and_then(|d| d.get("marketStatus")).and_then(Value::as_str) == Some("OPEN");
     let top_at = top.and_then(traded_at);
@@ -367,11 +388,12 @@ fn apply_over_market(body: &Value, raw: RawQuote) -> RawQuote {
         if o.get("overMarketStatus")?.as_str()? != "OPEN" {
             return None;
         }
-        let session = match o.get("tradingSessionType")?.as_str()? {
+        let session = match o.get("tradingSessionType")?.as_str()?.trim() {
             "OVERNIGHT" => Session::Overnight,
             "PRE_MARKET" => Session::Pre,
             "AFTER_MARKET" => Session::After,
-            _ => return None,
+            "REGULAR_MARKET" | "" => return None,
+            _ => Session::Extended,
         };
         let current = match (top_at, traded_at(o)) {
             (Some(top), Some(at)) => !regular_open || at >= top,
@@ -664,91 +686,37 @@ fn unix_now() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// HTTPS transport (WinHTTP)
+// HTTPS transport (net.rs)
 // ---------------------------------------------------------------------------
 
+// The same bounds as the WinHTTP timeouts this module used before net.rs: 5 s each for name
+// resolution and connect, 10 s each for sending and receiving.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 fn http_get_json(host: &str, path: &str) -> Result<Value, Failure> {
-    let net = |what: &str, e: windows::core::Error| Failure::Network(format!("{what}: {}", e.message()));
-    unsafe {
-        let ua = format!("TouchDeck/{}", env!("CARGO_PKG_VERSION"));
-        let session = WinHttpOpen(&HSTRING::from(ua), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, None, None, 0);
-        if session.is_null() {
-            return Err(Failure::Network("WinHttpOpen failed".into()));
-        }
-        struct HGuard(*mut core::ffi::c_void);
-        impl Drop for HGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if !self.0.is_null() {
-                        let _ = WinHttpCloseHandle(self.0);
-                    }
-                }
-            }
-        }
-        let _sg = HGuard(session);
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
-
-        let conn = WinHttpConnect(session, &HSTRING::from(host), HTTPS_PORT, 0);
-        if conn.is_null() {
-            return Err(Failure::Network("WinHttpConnect failed".into()));
-        }
-        let _cg = HGuard(conn);
-
-        let req = WinHttpOpenRequest(
-            conn,
-            &HSTRING::from("GET"),
-            &HSTRING::from(path),
-            None,
-            None,
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if req.is_null() {
-            return Err(Failure::Network("WinHttpOpenRequest failed".into()));
-        }
-        let _rg = HGuard(req);
-
-        let headers = HSTRING::from("Accept: application/json\r\n");
-        WinHttpSendRequest(req, Some(headers.as_wide()), None, 0, 0, 0)
-            .map_err(|e| net("WinHttpSendRequest", e))?;
-        WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(|e| net("WinHttpReceiveResponse", e))?;
-
-        let mut status: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            None,
-            Some(&mut status as *mut _ as *mut _),
-            &mut status_len,
-            std::ptr::null_mut(),
-        );
-        if status != 200 {
-            return Err(Failure::Api(format!("HTTP {status}")));
-        }
-
-        let mut out = Vec::new();
-        loop {
-            let mut avail: u32 = 0;
-            WinHttpQueryDataAvailable(req, &mut avail).map_err(|e| net("WinHttpQueryDataAvailable", e))?;
-            if avail == 0 {
-                break;
-            }
-            let chunk = avail.min(65536) as usize;
-            let mut buf = vec![0u8; chunk];
-            let mut read = 0u32;
-            WinHttpReadData(req, buf.as_mut_ptr() as *mut _, chunk as u32, &mut read)
-                .map_err(|e| net("WinHttpReadData", e))?;
-            if read == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > 1024 * 1024 {
-                return Err(Failure::Format("response too large".into()));
-            }
-        }
-        serde_json::from_slice(&out).map_err(|_| Failure::Format("response is not JSON".into()))
-    }
+    let body = net::get(&net::Get {
+        host,
+        port: HTTPS_PORT,
+        path,
+        secure: true,
+        use_proxy: true,
+        follow_redirects: true,
+        // As before net.rs: a proxy that authenticates with the Windows logon keeps working.
+        windows_logon: true,
+        connect_timeout: CONNECT_TIMEOUT,
+        total_timeout: TOTAL_TIMEOUT,
+        max_bytes: MAX_BODY_BYTES,
+        headers: "",
+    })
+    .map_err(|e| match e {
+        NetError::Connect(m) => Failure::Network(m),
+        NetError::Timeout => Failure::Network("timeout".into()),
+        NetError::Status(code) => Failure::Api(format!("HTTP {code}")),
+        NetError::TooLarge => Failure::Format("response too large".into()),
+    })?;
+    serde_json::from_slice(&body).map_err(|_| Failure::Format("response is not JSON".into()))
 }
 
 fn to_quote(market: Market, raw: RawQuote) -> Quote {
@@ -773,6 +741,54 @@ fn to_quote(market: Market, raw: RawQuote) -> Quote {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
+        traded_at: None,
+        block_missing: false,
+        regular_open: false,
+        regular_closed: false,
+    }
+}
+
+// A Korean or US stock with its extended-session block applied, plus what keep_extended needs:
+// the time of the trade shown and whether the block was there at all.
+fn stock_quote(market: Market, body: &Value) -> Result<Quote, Failure> {
+    let raw = apply_over_market(body, parse_quote(body)?);
+    let top = body.pointer("/datas/0");
+    let block = top.and_then(|d| d.get("overMarketPriceInfo")).filter(|b| !b.is_null());
+    let shown = if raw.session.is_some() { block } else { top };
+    let status = top.and_then(|d| d.get("marketStatus")).and_then(Value::as_str);
+    Ok(Quote {
+        traded_at: shown.and_then(traded_at),
+        block_missing: block.is_none(),
+        regular_open: status == Some("OPEN"),
+        regular_closed: status == Some("CLOSE"),
+        ..to_quote(market, raw)
+    })
+}
+
+// A stock's block can be null between sessions: live 2026-12-07, KO had an overnight block at
+// 13:42 KST but none from 04:00 ET pre-market until at least 04:23, and JPM and XOM got theirs
+// only with their first pre-market trade. While the block is missing, the extended-session quote
+// received last stays as it was (session label and fetch time included) for at most
+// KEEP_EXTENDED_FOR after its trade, until the regular session is open (marketStatus OPEN) with a
+// newer trade, or an open one gives no time to compare, or until the day is closed (marketStatus
+// CLOSE) with a close newer than the kept trade: a pre-market price kept through a gap must not
+// outlive that day's close. The times alone cannot decide: before the KRX open the top-level time
+// follows the response (see apply_over_market); a closed day's time is its session end. A block that is there
+// but closed or stale (apply_over_market) is never overridden. 12 hours spans every gap between
+// extended sessions of one trading day (NXT 20:00 to 08:00 is the longest) but no weekend.
+fn keep_extended(prev: Option<&Quote>, new: Quote, now_micros: i64) -> Quote {
+    let Some(p) = prev.filter(|p| new.block_missing && new.session.is_none() && p.session.is_some()) else {
+        return new;
+    };
+    let Some(p_at) = p.traded_at else {
+        return new;
+    };
+    let regular_newer = (new.regular_open && new.traded_at.is_none_or(|at| at > p_at))
+        || (new.regular_closed && new.traded_at.is_some_and(|at| at > p_at));
+    if regular_newer || now_micros - p_at > KEEP_EXTENDED_FOR_MICROS {
+        new
+    } else {
+        p.clone()
     }
 }
 
@@ -783,7 +799,7 @@ fn fetch_quote(ticker: &Ticker) -> Result<Quote, Failure> {
     let raw = match ticker.market {
         Market::Fx | Market::Energy => parse_market_index(&body, ticker.market)?,
         // US indices and futures have no such block.
-        Market::Krx | Market::Nas | Market::Nys | Market::Ams => apply_over_market(&body, parse_quote(&body)?),
+        Market::Krx | Market::Nas | Market::Nys | Market::Ams => return stock_quote(ticker.market, &body),
         _ => parse_quote(&body)?,
     };
     Ok(to_quote(ticker.market, raw))
@@ -971,6 +987,7 @@ fn run_worker(shared: Arc<(Mutex<HashMap<String, Entry>>, Condvar)>) {
                     Ok(quote) => {
                         hosts.remove(host);
                         e.failures = 0;
+                        let quote = keep_extended(e.state.quote.as_ref(), quote, unix * 1_000_000);
                         e.state = TileState { quote: Some(quote), error: None };
                         e.next_due = now + if open { OPEN_INTERVAL } else { CLOSED_INTERVAL };
                     }
@@ -1434,6 +1451,86 @@ mod tests {
     }
 
     #[test]
+    fn unknown_session_values_still_show_the_extended_price() {
+        // A tradingSessionType Naver may add (Nasdaq 23-hour trading) keeps the price, labelled
+        // neutrally; REGULAR_MARKET and an empty value stay ignored.
+        let with_kind = |kind: &str| {
+            let mut body = us_overnight_body("NVDA.O");
+            body["datas"][0]["overMarketPriceInfo"]["tradingSessionType"] = json!(kind);
+            with_over_market(body)
+        };
+        let q = with_kind("NIGHT_MARKET");
+        assert_eq!((q.price, q.change, q.session), (136.14, -2.67, Some(Session::Extended)));
+        assert_eq!(serde_json::to_value(Session::Extended).unwrap(), json!("extended"));
+        assert_eq!(to_quote(Market::Nas, q).session, Some(Session::Extended));
+        assert_eq!(with_kind(" OVERNIGHT ").session, Some(Session::Overnight));
+        for ignored in ["REGULAR_MARKET", ""] {
+            assert_eq!((with_kind(ignored).price, with_kind(ignored).session), (138.81, None), "{ignored}");
+        }
+        // Without both times an unknown session follows the pre-market and overnight fallback:
+        // taken only while marketStatus is not OPEN.
+        let mut untimed = us_overnight_body("NVDA.O");
+        untimed["datas"][0]["overMarketPriceInfo"]["tradingSessionType"] = json!("NIGHT_MARKET");
+        untimed["datas"][0]["overMarketPriceInfo"].as_object_mut().unwrap().remove("localTradedAt");
+        assert_eq!(with_over_market(untimed.clone()).session, Some(Session::Extended));
+        untimed["datas"][0]["marketStatus"] = json!("OPEN");
+        assert_eq!(with_over_market(untimed).session, None);
+    }
+
+    #[test]
+    fn unknown_marketstatus_never_drops_the_quote() {
+        for status in ["HALT", "PRE_OPEN_NIGHT", ""] {
+            let mut body = us_overnight_body("NVDA.O");
+            body["datas"][0]["marketStatus"] = json!(status);
+            assert_eq!(with_over_market(body.clone()).session, Some(Session::Overnight), "{status}");
+            body["datas"][0]["overMarketPriceInfo"] = Value::Null;
+            let q = stock_quote(Market::Nas, &body).unwrap();
+            assert_eq!((q.price, q.session, q.regular_open), (138.81, None, false), "{status}");
+        }
+        let mut missing = us_overnight_body("NVDA.O");
+        missing["datas"][0].as_object_mut().unwrap().remove("marketStatus");
+        assert_eq!(with_over_market(missing).session, Some(Session::Overnight));
+    }
+
+    #[test]
+    fn night_session_reported_open_compares_trade_times_across_midnight() {
+        let night = |status: &str, top_at: &str, block_at: &str| {
+            let mut body = us_overnight_body("NVDA.O");
+            body["datas"][0]["marketStatus"] = json!(status);
+            body["datas"][0]["localTradedAt"] = json!(top_at);
+            body["datas"][0]["overMarketPriceInfo"]["localTradedAt"] = json!(block_at);
+            body
+        };
+        // Weekday night reported OPEN: Monday's close on top, a trade after midnight ET in the block.
+        let q = with_over_market(night("OPEN", "2026-12-07T16:00:00-05:00", "2026-12-08T00:30:00-05:00"));
+        assert_eq!(q.session, Some(Session::Overnight));
+        // The same trade written in Korean time (already Tuesday afternoon) compares the same way.
+        let q = with_over_market(night("OPEN", "2026-12-07T16:00:00-05:00", "2026-12-08T14:30:00+09:00"));
+        assert_eq!(q.session, Some(Session::Overnight));
+        // Tuesday's regular trade beats a block left from the night before, across the date change.
+        let q = with_over_market(night("OPEN", "2026-12-08T09:31:00-05:00", "2026-12-08T03:59:00-05:00"));
+        assert_eq!((q.price, q.session), (138.81, None));
+        // A night where the top level follows the overnight trades: whichever trade is newer wins.
+        let q = with_over_market(night("OPEN", "2026-12-08T00:31:00-05:00", "2026-12-08T00:30:00-05:00"));
+        assert_eq!(q.session, None);
+
+        // The kept price (16절) across midnight: a 23:50 ET overnight trade stays at 00:10 while the
+        // block is missing and marketStatus says OPEN with Monday's close, and gives way to
+        // Tuesday's regular session.
+        let prev = stock_quote(Market::Nas, &night("OPEN", "2026-12-07T16:00:00-05:00", "2026-12-07T23:50:00-05:00")).unwrap();
+        assert_eq!(prev.session, Some(Session::Overnight));
+        let mut gone = night("OPEN", "2026-12-07T16:00:00-05:00", "2026-12-07T23:50:00-05:00");
+        gone["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        let gone = stock_quote(Market::Nas, &gone).unwrap();
+        assert_eq!(keep_extended(Some(&prev), gone, micros("2026-12-08T00:10:00-05:00")), prev);
+        let mut open = night("OPEN", "2026-12-08T09:31:00-05:00", "2026-12-07T23:50:00-05:00");
+        open["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        let open = stock_quote(Market::Nas, &open).unwrap();
+        let q = keep_extended(Some(&prev), open, micros("2026-12-08T09:31:05-05:00"));
+        assert_eq!((q.price, q.session), (138.81, None));
+    }
+
+    #[test]
     fn empty_datas_is_not_found() {
         // Live response for an unknown code (domestic 999999 and Q500001, NYSE KO with a ".N"
         // suffix, BRK.B).
@@ -1870,5 +1967,161 @@ mod tests {
         let hits = search("삼성").unwrap();
         println!("{hits:?}");
         assert!(hits.iter().any(|h| h.market == "krx" && h.symbol == "005930"));
+    }
+
+    // Shaped after KO (NYSE) on the polling host, 2026-12-07: Friday's close 95.72 on top, the
+    // overnight block (95.87 at 23:08:33 ET, live 13:42 KST), then no block from the 04:00 ET
+    // pre-market until its first trade (null live 18:11-18:23 KST, PRE_MARKET at 04:32:13 ET).
+    fn ko_body(block: Value) -> Value {
+        json!({"pollingInterval": 7000, "datas": [{
+            "reutersCode": "KO", "symbolCode": "KO", "stockName": "코카콜라",
+            "closePrice": "95.72", "compareToPreviousClosePrice": "0.40",
+            "compareToPreviousPrice": {"code": "2", "text": "상승", "name": "RISING"},
+            "fluctuationsRatio": "0.42", "marketStatus": "CLOSE",
+            "localTradedAt": "2026-12-04T16:00:00-05:00",
+            "overMarketPriceInfo": block,
+            "currencyType": {"code": "USD", "text": "US dollar", "name": "USD"}}]})
+    }
+
+    fn ko_overnight_block() -> Value {
+        json!({"tradingSessionType": "OVERNIGHT", "overMarketStatus": "OPEN", "overPrice": "95.87",
+            "compareToPreviousPrice": {"code": "2", "text": "상승", "name": "RISING"},
+            "compareToPreviousClosePrice": "0.15", "fluctuationsRatio": "0.16",
+            "localTradedAt": "2026-12-06T23:08:33-05:00"})
+    }
+
+    fn micros(text: &str) -> i64 {
+        iso_micros(text).unwrap()
+    }
+
+    #[test]
+    fn extended_price_stays_while_the_block_is_missing() {
+        let overnight = stock_quote(Market::Nys, &ko_body(ko_overnight_block())).unwrap();
+        assert_eq!((overnight.price, overnight.session), (95.87, Some(Session::Overnight)));
+        assert_eq!(overnight.traded_at, Some(micros("2026-12-06T23:08:33-05:00")));
+
+        // Pre-market with no block yet: the overnight quote stays, label and fetch time included.
+        let pre = stock_quote(Market::Nys, &ko_body(Value::Null)).unwrap();
+        assert_eq!((pre.price, pre.session, pre.block_missing), (95.72, None, true));
+        let now = micros("2026-12-07T04:23:12-05:00");
+        let kept = keep_extended(Some(&overnight), pre.clone(), now);
+        assert_eq!(kept, overnight);
+        // It keeps staying on the next polls, and an absent block counts as missing too.
+        let mut absent = ko_body(Value::Null);
+        absent["datas"][0].as_object_mut().unwrap().remove("overMarketPriceInfo");
+        let absent = stock_quote(Market::Nys, &absent).unwrap();
+        assert_eq!(keep_extended(Some(&kept), absent, now + 60_000_000), overnight);
+
+        // The first pre-market trade replaces it as usual.
+        let mut first = ko_overnight_block();
+        first["tradingSessionType"] = json!("PRE_MARKET");
+        first["overPrice"] = json!("95.95");
+        first["localTradedAt"] = json!("2026-12-07T04:25:00-05:00");
+        let first = stock_quote(Market::Nys, &ko_body(first)).unwrap();
+        assert_eq!(keep_extended(Some(&kept), first.clone(), now), first);
+    }
+
+    #[test]
+    fn opened_regular_session_takes_over_from_a_kept_extended_price() {
+        let overnight = stock_quote(Market::Nys, &ko_body(ko_overnight_block())).unwrap();
+        let mut open = ko_body(Value::Null);
+        open["datas"][0]["marketStatus"] = json!("OPEN");
+        open["datas"][0]["closePrice"] = json!("96.00");
+        open["datas"][0]["localTradedAt"] = json!("2026-12-07T09:31:00-05:00");
+        let open = stock_quote(Market::Nys, &open).unwrap();
+        let q = keep_extended(Some(&overnight), open, micros("2026-12-07T09:31:05-05:00"));
+        assert_eq!((q.price, q.session), (96.00, None));
+    }
+
+    #[test]
+    fn old_extended_prices_and_present_blocks_are_not_kept() {
+        let overnight = stock_quote(Market::Nys, &ko_body(ko_overnight_block())).unwrap();
+        let pre = stock_quote(Market::Nys, &ko_body(Value::Null)).unwrap();
+        // More than 12 hours after its trade the extended price gives way to the regular close.
+        let at = micros("2026-12-06T23:08:33-05:00");
+        assert_eq!(keep_extended(Some(&overnight), pre.clone(), at + KEEP_EXTENDED_FOR_MICROS).session, Some(Session::Overnight));
+        assert_eq!(keep_extended(Some(&overnight), pre.clone(), at + KEEP_EXTENDED_FOR_MICROS + 1), pre);
+        // Without the extended trade's time nothing is kept, and an open regular session without
+        // a time to compare takes over.
+        let untimed = Quote { traded_at: None, ..overnight.clone() };
+        assert_eq!(keep_extended(Some(&untimed), pre.clone(), at), pre);
+        let open_untimed = Quote { traded_at: None, regular_open: true, ..pre.clone() };
+        assert_eq!(keep_extended(Some(&overnight), open_untimed.clone(), at), open_untimed);
+        // A block that is there but closed leaves the regular price, as in 0.3.5.
+        let mut closed = ko_overnight_block();
+        closed["overMarketStatus"] = json!("CLOSE");
+        let closed = stock_quote(Market::Nys, &ko_body(closed)).unwrap();
+        assert_eq!(keep_extended(Some(&overnight), closed.clone(), at), closed);
+        // Nothing to keep: a regular quote before, or no quote at all.
+        assert_eq!(keep_extended(Some(&pre), pre.clone(), at), pre);
+        assert_eq!(keep_extended(None, pre.clone(), at), pre);
+    }
+
+    #[test]
+    fn nxt_keeps_its_after_market_price_without_a_block_but_not_over_the_krx_open() {
+        let after = stock_quote(Market::Krx, &krx_after_market_body()).unwrap();
+        assert_eq!(after.session, Some(Session::After));
+        // A null block during the after-market: 15:41 is newer than the 15:30 close, so it stays.
+        let mut gone = krx_after_market_body();
+        gone["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        let gone = stock_quote(Market::Krx, &gone).unwrap();
+        assert_eq!(keep_extended(Some(&after), gone, micros("2026-12-07T15:45:00+09:00")), after);
+        // Before the KRX open the top-level time follows the response, so it is later than any
+        // trade; a pre-market block gone missing then still keeps its price (PREOPEN, live 08:52).
+        let pre = stock_quote(Market::Krx, &krx_pre_market_body()).unwrap();
+        let mut preopen = krx_pre_market_body();
+        preopen["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        preopen["datas"][0]["localTradedAt"] = json!("2026-12-07T08:20:00.000000+09:00");
+        let preopen = stock_quote(Market::Krx, &preopen).unwrap();
+        assert!(preopen.traded_at > pre.traded_at && !preopen.regular_open);
+        assert_eq!(keep_extended(Some(&pre), preopen, micros("2026-12-07T08:20:00+09:00")), pre);
+        // 0.3.5's rule still wins while the block is there: at 09:00:13 the open KRX session drops
+        // the stale 08:50 pre-market block, whatever was shown before.
+        let opening = stock_quote(Market::Krx, &krx_opening_body()).unwrap();
+        let q = keep_extended(Some(&pre), opening, micros("2026-12-07T09:00:13+09:00"));
+        assert_eq!((q.price, q.session), (193500.0, None));
+        // And a null block once the KRX session trades newer than the kept pre-market price.
+        let mut open = krx_opening_body();
+        open["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        let open = stock_quote(Market::Krx, &open).unwrap();
+        let q = keep_extended(Some(&pre), open, micros("2026-12-07T09:00:30+09:00"));
+        assert_eq!((q.price, q.session), (193500.0, None));
+    }
+
+    #[test]
+    fn a_closed_day_with_a_newer_close_takes_over_from_a_kept_extended_price() {
+        // KRX: the pre-market price kept through a gap, then the day's CLOSE response (its time is
+        // the 20:00 session end, as in krx_body) with no block: the close wins.
+        let pre = stock_quote(Market::Krx, &krx_pre_market_body()).unwrap();
+        let mut closed = krx_pre_market_body();
+        closed["datas"][0]["overMarketPriceInfo"] = Value::Null;
+        closed["datas"][0]["marketStatus"] = json!("CLOSE");
+        closed["datas"][0]["closePrice"] = json!("190,900");
+        closed["datas"][0]["closePriceRaw"] = json!("190900");
+        closed["datas"][0]["localTradedAt"] = json!("2026-12-07T20:00:00+09:00");
+        let closed = stock_quote(Market::Krx, &closed).unwrap();
+        assert!(closed.regular_closed && !closed.regular_open);
+        let q = keep_extended(Some(&pre), closed, micros("2026-12-07T20:05:00+09:00"));
+        assert_eq!((q.price, q.session), (190900.0, None));
+        // US: a kept pre-market price gives way to the 16:00 close of the same day...
+        let mut us_pre = ko_overnight_block();
+        us_pre["tradingSessionType"] = json!("PRE_MARKET");
+        us_pre["localTradedAt"] = json!("2026-12-07T09:29:00-05:00");
+        let us_pre = stock_quote(Market::Nys, &ko_body(us_pre)).unwrap();
+        let mut us_closed = ko_body(Value::Null);
+        us_closed["datas"][0]["localTradedAt"] = json!("2026-12-07T16:00:00-05:00");
+        let us_closed = stock_quote(Market::Nys, &us_closed).unwrap();
+        let evening = micros("2026-12-07T17:00:00-05:00");
+        assert_eq!(keep_extended(Some(&us_pre), us_closed.clone(), evening), us_closed);
+        // ...but an after-market price newer than the close stays, and so does the overnight price
+        // against the previous trading day's close (as in extended_price_stays_while_the_block_is_missing).
+        let mut us_after = ko_overnight_block();
+        us_after["tradingSessionType"] = json!("AFTER_MARKET");
+        us_after["localTradedAt"] = json!("2026-12-07T19:59:00-05:00");
+        let us_after = stock_quote(Market::Nys, &ko_body(us_after)).unwrap();
+        assert_eq!(keep_extended(Some(&us_after), us_closed.clone(), micros("2026-12-07T20:30:00-05:00")), us_after);
+        // A closed day without a time decides nothing.
+        let untimed = Quote { traded_at: None, ..us_closed };
+        assert_eq!(keep_extended(Some(&us_pre), untimed, evening), us_pre);
     }
 }

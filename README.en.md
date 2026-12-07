@@ -28,8 +28,9 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - **Audio output switching**: cycle through or pick the active output device (speakers ↔ headset, etc.) with one tap
   - **Media control & now playing (SMTC)**: play/pause, next/previous track, stop, and the title of the track currently playing
   - **Hotkey recording & multi-actions**: a key-combination recorder and multi-step sequences with delays
-  - **Info tiles**: live clock, a **configurable hardware monitor (CPU usage/clock/temperature, RAM, GPU usage/temperature/clock/VRAM)**, and a now-playing widget
+  - **Info tiles**: live clock, a **hardware tile (basic source: CPU usage/clock, RAM, GPU usage/temperature/clock/VRAM)**, and a now-playing widget
   - **Stock quote tiles**: show the current price and the change against the previous close for Korean (KRX) and US (NASDAQ / NYSE / NYSE American) stocks, major indices and futures, won exchange rates, WTI crude oil, Bitcoin and Ethereum, with no brokerage account or key. See [details below](#stock-quote-tiles).
+  - **LHM and manual sources of the hardware tile**: show up to 4 values from the local web server of a program running on the same PC (e.g. the CPU temperature from LHM) on one tile. See [details below](#hardware-tile-lhm-and-manual-sources).
   - **Multiple pages**: swipe left and right by touch or mouse, page buttons, copy or move buttons between pages
 - **Design & layout customization**
   - Columns and rows (`2×1` to `10×8`), slot size (`76px` to `180px`), gap, corner radius, font size scaled to slot size, and rounded icon masking
@@ -66,6 +67,28 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
 - A tile shows the name, current price, change and change rate (up in red, down in blue, as in Korean markets) and the time of the last successful fetch. When a fetch fails, the last good value stays and the tile tells apart `Symbol not found`, `Network error`, `Quote server error` and `Quote format changed`.
 - Korean stocks traded on Nextrade show its price and Naver's change during the pre-market (08:00-08:50, its last price kept until KRX opens) and after-market (15:30-20:00), marked `Pre` or `After` next to the fetch time. At other times the tile shows the KRX price.
 - US stocks show the price and Naver's change of the overnight (daytime in Korea), pre-market and after-market sessions, marked `Overnight`, `Pre` or `After` next to the fetch time. US indices and futures are not affected.
+- Right after a session switch, Naver may leave out the extended-hours price until the new session's first trade. Until then the tile keeps the extended-hours price it got last, with its session mark and fetch time. It goes back to the regular price once the regular session opens with a newer trade, or 12 hours after that extended-hours trade. A restart drops the kept price.
+- If Naver sends a session value this app does not know (one Nasdaq's 23-hour trading may add, say), the tile still shows that session's price, marked `Ext.`
+
+---
+
+## Hardware tile: LHM and manual sources
+
+> **Since 0.3.6 the basic source of the hardware tile no longer has a CPU temperature item.** CPU temperature is shown by the **LHM** source of the hardware tile (the LibreHardwareMonitor web server). On existing tiles the CPU temperature item shows `→LHM`, and the basic source no longer offers it.
+
+- In the info tile editor, keep the type at **Hardware** and pick a source. **Basic (no install)** is the existing hardware monitor (CPU, RAM, GPU usage and more), **LHM** gives every sensor including temperatures and fans, and **Manual (advanced)** reads a URL value. Switching to the basic source while items are set removes them, so the editor asks first. A tile shows up to 4 items; each item has a label, unit, digits shown and text color, and each tile has a refresh interval (2.5, 5, 10 or 30 seconds).
+- **LHM** source: needs LHM (LibreHardwareMonitor) 0.9.6 or later. Turn on its web server following the setup steps in the editor, then press **Check connection** and pick items from the sensor list.
+  1. Run LHM and turn on Remote Web Server → Run. The default address is `http://127.0.0.1:8085`.
+  2. After changing settings, quit LHM with File → Exit and start it again. If it is killed, the changed settings are not saved.
+  3. To keep other PCs out, press **Block other PCs** under **Firewall** in the editor and approve the Windows admin prompt.
+- **Warning: the LHM 0.9.6 web server cannot be limited to 127.0.0.1 and listens on every network address of this PC.** **Block other PCs** adds an inbound TCP block rule for the port of the current address (e.g. `TouchDeck - Block LHM web server (TCP 8085)`), and adds nothing if a rule with that name is already there. The rule wins over a firewall allow given to LHM on its first run, and **Unblock** deletes only the rule with that name. The firewall block only stops access from other PCs, so TouchDeck reading on the same PC is not affected.
+- LHM 0.9.6 breaks its web server login when it starts again ([LHM issue #1552](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/issues/1552)), so using a login is not recommended. The login form is folded under **Web server login (advanced)** in the editor; when the connection check shows `Login required`, **Open login** unfolds it.
+- **Manual (advanced)**: enter an `http://` address and a JSON Pointer (e.g. `/value`) to read a number, string or true/false value.
+- Only `http://` addresses on `127.0.0.1`, `localhost` or `[::1]` are allowed. TouchDeck sends GET only, follows no redirects and uses no proxy. A request fails if it does not connect within 0.5 seconds, does not finish within 1 second, or returns more than 1 MiB. `localhost` tries IPv6 (`::1`) first, so enter `127.0.0.1` for a server that listens on IPv4 only.
+- Several tiles with the same address share one request. After a failure TouchDeck retries after 5, 10, 20 and then every 30 seconds, and stops requesting 20 seconds after the tile leaves the screen. The TouchDeck backend extracts the value from the JSON and passes only the value to the screen.
+- Instead of a value, a tile can show `No response` (no server or timeout), `Not found` (the server answered but has no value), `Bad format` (not JSON or an HTTP error), a key icon and `Login` (web server login missing or wrong, HTTP 401 or 403; the key alone on a narrow tile) or `Needs review`. Hover over the icon to see the cause.
+- LHM and manual tiles in an imported config start as `Needs review` and send no request until you review the addresses in the editor and allow them. The LHM web server also accepts fan control changes and min/max resets through GET requests, so always check the addresses in a config someone else gave you. Items picked from the sensor list only create read addresses.
+- The web server login is stored in a separate file (`data_secrets.dat`), not in the config file, encrypted for the current Windows user (DPAPI), so it has to be entered again on another PC or account.
 
 ---
 
@@ -135,6 +158,8 @@ TouchDeck/
     ├── win_focus.rs            # Window restore and foreground activation, Explorer de-duplication
     ├── win_media.rs            # Core Audio volume control, media keys, hotkeys
     ├── win_window.rs           # Startup shortcut management
+    ├── net.rs                  # WinHTTP GET (timeouts, response size cap, redirect and proxy settings)
+    ├── data.rs                 # Data tile fetching, cache and retries, and data source (sources/) interpretation
     ├── stock.rs                # Stock, index, FX and crypto quotes (Naver Finance, Upbit), symbol search and fetch schedule
     └── lib.rs                  # Tauri commands and system tray
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "touchdeck"
-version = "0.3.5"
+version = "0.3.6"
 description = "Lightweight Windows touchscreen launcher & Stream Deck alternative"
 authors = ["ForUltraplayer"]
 edition = "2021"
@@ -32,7 +32,6 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_Performance",
     "Win32_System_Power",
-    "Win32_System_Wmi",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Variant",
@@ -47,6 +46,7 @@ features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Networking_WinHttp",
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     "Win32_System_Registry",

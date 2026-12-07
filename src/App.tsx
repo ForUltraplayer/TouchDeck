@@ -16,6 +16,7 @@ import {
   Unlock,
 } from "lucide-react";
 import { api, assetUrl, hexToRgba, stockKey } from "./api";
+import { collectDataTargets, dataKey, type DataValueState } from "./dataTile";
 import { ButtonDock } from "./components/ButtonDock";
 import { ButtonEditorModal } from "./components/ButtonEditorModal";
 import { ButtonTile } from "./components/ButtonTile";
@@ -83,6 +84,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const [nowPlaying, setNowPlaying] = useState<NowPlayingInfo | null>(null);
   const [systemStats, setSystemStats] = useState<SystemStats | null>(null);
   const [stockQuotes, setStockQuotes] = useState<Record<string, StockTileState>>({});
+  const [dataValues, setDataValues] = useState<Record<string, DataValueState>>({});
   const [runningStatus, setRunningStatus] = useState<RunningStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [clockText, setClockText] = useState(() => formatClock(language));
@@ -102,6 +104,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const runningInFlightRef = useRef(false);
   const mediaInFlightRef = useRef(false);
   const stockInFlightRef = useRef(false);
+  const dataInFlightRef = useRef(false);
   const requestedAssetsRef = useRef(new Set<string>());
   const wantNoActivateRef = useRef(true);
   const slotDragPendingRef = useRef<{
@@ -269,7 +272,6 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       const stockTargets = new Map<string, { market: string; symbol: string }>();
       let needMedia = false;
       let needStats = false;
-      let needTemp = false;
       let needVol = false;
 
       for (const b of items) {
@@ -287,10 +289,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             const target = { market: b.action.market, symbol: b.action.symbol };
             stockTargets.set(stockKey(target.market, target.symbol), target);
           }
-          if (b.action.kind === "sys_stats") {
-            needStats = true;
-            if (b.action.metrics?.includes("cpu_temp")) needTemp = true;
-          }
+          if (b.action.kind === "sys_stats") needStats = true;
         }
       }
 
@@ -371,17 +370,31 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             stockInFlightRef.current = false;
           });
       }
+      // Same as stocks: the backend fetches each URL on its own schedule, this reads its cache
+      const dataTargets = collectDataTargets(items.map((b) => b.action));
+      if (dataTargets.length > 0 && !dataInFlightRef.current) {
+        dataInFlightRef.current = true;
+        api
+          .getDataValues(dataTargets)
+          .then((vals) => {
+            const next = Object.fromEntries(dataTargets.map((tg, i) => [dataKey(tg.url, tg.pointer), vals[i]]));
+            setDataValues((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+          })
+          .catch(() => {})
+          .finally(() => {
+            dataInFlightRef.current = false;
+          });
+      }
       if (needStats && !statsInFlightRef.current) {
         statsInFlightRef.current = true;
         api
-          .getSystemStats(needTemp)
+          .getSystemStats()
           .then((next) =>
             setSystemStats((prev) =>
               prev &&
               prev.cpuPercent === next.cpuPercent &&
               prev.memPercent === next.memPercent &&
               prev.cpuClockMhz === next.cpuClockMhz &&
-              prev.cpuTempC === next.cpuTempC &&
               prev.gpuPercent === next.gpuPercent &&
               prev.gpuTempC === next.gpuTempC &&
               prev.gpuClockMhz === next.gpuClockMhz &&
@@ -716,6 +729,11 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         return;
       }
       if (item.action.type === "widget") {
+        return;
+      }
+      // A tile from a newer version is shown but never run
+      if (item.action.type === "unsupported") {
+        showToast(tRef.current("tile.unsupported"));
         return;
       }
       try {
@@ -1374,6 +1392,9 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
                   nowPlaying={nowPlaying}
                   systemStats={systemStats}
                   stockState={stockState}
+                  dataValues={
+                    item?.action.type === "widget" && item.action.kind === "data" ? dataValues : undefined
+                  }
                   clockText={clockText}
                   onExecute={handleExecute}
                   onVolumeStep={handleVolumeStep}
@@ -1446,7 +1467,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             style={{ left: contextMenu.x, top: contextMenu.y }}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {ctxItem.action.type !== "widget" && (
+            {ctxItem.action.type !== "widget" && ctxItem.action.type !== "unsupported" && (
               <button
                 type="button"
                 className="ctx-menu-item"

@@ -1,3 +1,5 @@
+import type { DataRow } from "./dataTile";
+
 export interface WindowConfig {
   x: number | null;
   y: number | null;
@@ -86,11 +88,20 @@ export type ButtonAction =
     }
   | {
       type: "widget";
-      kind: "clock" | "sys_stats" | "now_playing" | "stock";
+      kind: "clock" | "sys_stats" | "now_playing" | "stock" | "data";
       metrics?: string[];
       // Stock tiles only
       market?: StockMarket;
       symbol?: string;
+      // Data tiles only. confirmed false or absent (an imported tile): never requested.
+      rows?: DataRow[];
+      intervalMs?: number;
+      confirmed?: boolean;
+    }
+  // A type or widget kind from a newer version, kept as read and never run (actionCompat.ts)
+  | {
+      type: "unsupported";
+      raw: Record<string, unknown>;
     };
 
 // kidx: Korean index, kfut: KOSPI 200 futures, uidx: US index, fx: won exchange rate,
@@ -119,8 +130,9 @@ export interface StockQuote {
   // Minutes the source delays the quote by; 0 when realtime
   delayMinutes: number;
   // Price from outside the regular session: NXT pre- or after-market of a Korean stock, or the
-  // overnight, pre- or after-market of a US stock; null for the regular price
-  session: "overnight" | "pre" | "after" | null;
+  // overnight, pre- or after-market of a US stock, or "extended" for a session value the backend
+  // does not know; null for the regular price
+  session: "overnight" | "pre" | "after" | "extended" | null;
   // Unix milliseconds of the last successful fetch
   fetchedAt: number;
 }
@@ -229,7 +241,6 @@ export interface SystemStats {
   cpuPercent: number;
   memPercent: number;
   cpuClockMhz: number | null;
-  cpuTempC: number | null;
   gpuPercent: number | null;
   gpuTempC: number | null;
   gpuClockMhz: number | null;

@@ -117,8 +117,32 @@ pub struct MultiStep {
     pub delay_ms: u32,
 }
 
+// Action types and widget kinds this version understands. An action outside them (a type or
+// widget kind from a newer version, or a multi tile with such a step) loads as Unsupported, so
+// one tile from a newer config never resets the whole file. src/actionCompat.ts keeps the same lists.
+const KNOWN_ACTION_TYPES: &[&str] = &[
+    "app", "folder", "url", "media", "volume", "audio_device", "hotkey", "page", "multi", "discord", "widget",
+];
+const KNOWN_WIDGET_KINDS: &[&str] = &["clock", "sys_stats", "now_playing", "stock", "data"];
+
+fn is_unknown_action(raw: &serde_json::Value) -> bool {
+    let text = |key: &str| raw.get(key).and_then(serde_json::Value::as_str);
+    match text("type") {
+        Some("widget") => text("kind").is_some_and(|kind| !KNOWN_WIDGET_KINDS.contains(&kind)),
+        Some("multi") => raw
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(|s| s.get("action")).any(is_unknown_action)),
+        Some(kind) => !KNOWN_ACTION_TYPES.contains(&kind),
+        // No type, or not text: left to the derived parser, which reports it as broken
+        None => false,
+    }
+}
+
+// The derive below (remote = "Self") gives inherent serialize/deserialize functions; the trait
+// impls after the enum route Unsupported around them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 pub enum ButtonAction {
     App {
         exe: String,
@@ -177,7 +201,73 @@ pub enum ButtonAction {
         market: Option<String>, // "krx" | "nas" | "nys" | "ams"
         #[serde(default, skip_serializing_if = "Option::is_none")]
         symbol: Option<String>,
+        // Data tile settings (rows, intervalMs, confirmed) and fields written by newer versions.
+        // The frontend owns their shape; the data module validates every URL before a request,
+        // so a malformed value here never fails the config and is written back unchanged.
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
     },
+    /// An action from a newer version, kept exactly as read (as a JSON value) and written back
+    /// unchanged. It never runs; the UI shows it as a tile this version does not support.
+    #[serde(skip)]
+    Unsupported(serde_json::Value),
+}
+
+impl Serialize for ButtonAction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ButtonAction::Unsupported(raw) => raw.serialize(serializer),
+            known => ButtonAction::serialize(known, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ButtonAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if is_unknown_action(&raw) {
+            return Ok(ButtonAction::Unsupported(raw));
+        }
+        // A known type with broken fields still fails, as before
+        ButtonAction::deserialize(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A data tile from an imported file may point at URLs the user never saw. LibreHardwareMonitor
+/// changes sensors and resets min/max on plain GETs, so imported data tiles stay stopped until
+/// the user confirms their URLs in the editor; a missing flag already counts as unconfirmed.
+pub fn unconfirm_data_tiles(cfg: &mut DeckConfig) {
+    // A tile from a newer version (a folder of slots, say) may hold data tiles of its own; they
+    // are found by shape so that version too sees them unconfirmed.
+    fn visit_raw(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let is_data_tile = map.get("type").and_then(serde_json::Value::as_str) == Some("widget")
+                    && map.get("kind").and_then(serde_json::Value::as_str) == Some("data");
+                if is_data_tile {
+                    map.insert("confirmed".into(), false.into());
+                }
+                map.values_mut().for_each(visit_raw);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(visit_raw),
+            _ => {}
+        }
+    }
+    fn visit(action: &mut ButtonAction) {
+        match action {
+            ButtonAction::Widget { kind, extra, .. } if kind == "data" => {
+                extra.insert("confirmed".into(), false.into());
+            }
+            ButtonAction::Multi { steps } => steps.iter_mut().for_each(|s| visit(&mut s.action)),
+            ButtonAction::Unsupported(raw) => visit_raw(raw),
+            _ => {}
+        }
+    }
+    cfg.pages
+        .iter_mut()
+        .flat_map(|p| p.slots.values_mut())
+        .chain(cfg.vault.iter_mut())
+        .for_each(|item| visit(&mut item.action));
 }
 
 fn default_step() -> u8 {
@@ -405,6 +495,7 @@ impl Default for DeckConfig {
                     metrics: vec!["cpu_pct".into(), "ram_pct".into()],
                     market: None,
                     symbol: None,
+                    extra: Default::default(),
                 },
             },
         );
@@ -426,6 +517,7 @@ impl Default for DeckConfig {
                     metrics: Vec::new(),
                     market: None,
                     symbol: None,
+                    extra: Default::default(),
                 },
             },
         );
@@ -525,7 +617,7 @@ fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg
 }
 
-fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     // Per-process temp name so two processes never write into the same temp file.
     let tmp_path = dir.join(format!("{name}.{}.tmp", std::process::id()));
     let written = fs::File::create(&tmp_path)
@@ -541,14 +633,15 @@ fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String>
 }
 
 // DPAPI with the current-user scope: only this Windows account on this PC can decrypt.
-fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+// `entropy` keeps one store's blobs from being decrypted as another's.
+pub(crate) fn dpapi(input: &[u8], protect: bool, entropy: &[u8]) -> Result<Vec<u8>, String> {
     let data_in = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr() as *mut u8,
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        cbData: entropy.len() as u32,
+        pbData: entropy.as_ptr() as *mut u8,
     };
     let mut data_out = CRYPT_INTEGER_BLOB::default();
     unsafe {
@@ -594,7 +687,7 @@ fn save_discord_secrets(dir: &Path, dc: &DiscordConfig) -> Result<(), String> {
         refresh_token: dc.refresh_token.clone(),
     })
     .map_err(|e| e.to_string())?;
-    write_file_atomic(dir, DISCORD_SECRETS_FILE, &dpapi(&json, true)?)
+    write_file_atomic(dir, DISCORD_SECRETS_FILE, &dpapi(&json, true, DPAPI_ENTROPY)?)
 }
 
 // A missing or undecryptable file (another Windows user or PC, e.g. a copied
@@ -603,7 +696,7 @@ fn save_discord_secrets(dir: &Path, dc: &DiscordConfig) -> Result<(), String> {
 fn fill_discord_secrets(dir: &Path, dc: &mut DiscordConfig) {
     let secrets = fs::read(dir.join(DISCORD_SECRETS_FILE))
         .ok()
-        .and_then(|blob| dpapi(&blob, false).ok())
+        .and_then(|blob| dpapi(&blob, false, DPAPI_ENTROPY).ok())
         .and_then(|json| serde_json::from_slice::<DiscordSecrets>(&json).ok())
         .unwrap_or_default();
     dc.client_secret = secrets.client_secret;
@@ -920,10 +1013,11 @@ mod tests {
 
     #[test]
     fn dpapi_round_trips_and_rejects_other_data() {
-        let blob = dpapi(b"secret", true).unwrap();
+        let blob = dpapi(b"secret", true, DPAPI_ENTROPY).unwrap();
         assert!(!blob.windows(6).any(|w| w == b"secret"));
-        assert_eq!(dpapi(&blob, false).unwrap(), b"secret");
-        assert!(dpapi(b"not a dpapi blob", false).is_err());
+        assert_eq!(dpapi(&blob, false, DPAPI_ENTROPY).unwrap(), b"secret");
+        assert!(dpapi(&blob, false, b"TouchDeck.other").is_err());
+        assert!(dpapi(b"not a dpapi blob", false, DPAPI_ENTROPY).is_err());
     }
 
     #[test]
@@ -1200,6 +1294,192 @@ mod tests {
         // An unknown market is kept as text and never fails the config.
         let odd = serde_json::json!({ "type": "widget", "kind": "stock", "market": "xyz", "symbol": "?" });
         assert!(serde_json::from_value::<ButtonAction>(odd).is_ok());
+    }
+
+    fn data_tile(confirmed: Option<bool>) -> serde_json::Value {
+        let mut tile = serde_json::json!({
+            "type": "widget", "kind": "data", "metrics": [], "intervalMs": 5000,
+            "rows": [{
+                "label": "C.TMP", "url": "http://127.0.0.1:8085/Sensor?action=Get&id=%2Famdcpu%2F0%2Ftemperature%2F2",
+                "pointer": "/value", "unit": "°C", "decimals": 1, "color": "#F472B6",
+                "preset": { "source": "lhm", "sensorId": "/amdcpu/0/temperature/2" }
+            }]
+        });
+        if let Some(c) = confirmed {
+            tile["confirmed"] = c.into();
+        }
+        tile
+    }
+
+    #[test]
+    fn data_tiles_and_unknown_widget_fields_round_trip_unchanged() {
+        let tile = data_tile(Some(true));
+        let action: ButtonAction = serde_json::from_value(tile.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), tile);
+        // A row color is optional: rows saved before it existed load and save unchanged.
+        let mut plain = tile.clone();
+        plain["rows"][0].as_object_mut().unwrap().remove("color");
+        let action: ButtonAction = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), plain);
+        // The tag stays the tag: it never lands in the extra map and is written once.
+        let ButtonAction::Widget { extra, .. } = &action else { panic!("not a widget") };
+        assert!(!extra.contains_key("type") && !extra.contains_key("kind"));
+
+        // A widget from a newer version keeps fields this build does not know.
+        let future = serde_json::json!({
+            "type": "widget", "kind": "graph", "metrics": ["cpu_pct"], "market": "krx",
+            "plugin": { "id": "x", "nested": [1, 2.5, null] }, "flag": true
+        });
+        let action: ButtonAction = serde_json::from_value(future.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), future);
+
+        // Malformed data tile fields never fail the config.
+        let odd = serde_json::json!({ "type": "widget", "kind": "data", "rows": "not a list", "confirmed": "yes" });
+        assert!(serde_json::from_value::<ButtonAction>(odd).is_ok());
+    }
+
+    #[test]
+    fn hardware_tiles_of_both_versions_round_trip_through_the_config() {
+        // The editor shows both as one "hardware" type; on disk they stay two kinds. 0.3.5 saved
+        // the basic tile like this (cpu_temp included), 0.3.6 adds data tiles with row colors.
+        let basic = serde_json::json!({ "type": "widget", "kind": "sys_stats", "metrics": ["cpu_pct", "cpu_temp", "gpu_temp"] });
+        let slot = |id: &str, action: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "label": "hw", "showLabel": true, "fontSize": 13, "textColor": "#fff",
+                "bgColor": null, "bgOpacity": null, "iconPath": null, "action": action
+            })
+        };
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("h1", basic.clone());
+        json["pages"][0]["slots"]["1"] = slot("h2", data_tile(Some(true)));
+        let cfg: DeckConfig = serde_json::from_value(json).unwrap();
+        let out = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(out["pages"][0]["slots"]["0"]["action"], basic);
+        assert_eq!(out["pages"][0]["slots"]["1"]["action"], data_tile(Some(true)));
+        // Loading the saved file again changes nothing.
+        let again: DeckConfig = serde_json::from_value(out.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), out);
+    }
+
+    #[test]
+    fn unconfirm_data_tiles_resets_pages_vault_and_multi_steps_only_for_data_tiles() {
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = serde_json::json!({
+            "id": "d1", "label": "d", "showLabel": true, "fontSize": 13, "textColor": "#fff",
+            "bgColor": null, "bgOpacity": null, "iconPath": null, "action": data_tile(Some(true))
+        });
+        json["pages"][0]["slots"]["1"] = serde_json::json!({
+            "id": "d2", "label": "d", "showLabel": true, "fontSize": 13, "textColor": "#fff",
+            "bgColor": null, "bgOpacity": null, "iconPath": null,
+            "action": { "type": "multi", "steps": [{ "action": data_tile(Some(true)), "delayMs": 0 }] }
+        });
+        json["vault"] = serde_json::json!([{
+            "id": "d3", "label": "d", "showLabel": true, "fontSize": 13, "textColor": "#fff",
+            "bgColor": null, "bgOpacity": null, "iconPath": null, "action": data_tile(None)
+        }]);
+        let mut cfg: DeckConfig = serde_json::from_value(json).unwrap();
+        unconfirm_data_tiles(&mut cfg);
+        let out = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(out["pages"][0]["slots"]["0"]["action"]["confirmed"], false);
+        assert_eq!(out["pages"][0]["slots"]["1"]["action"]["steps"][0]["action"]["confirmed"], false);
+        assert_eq!(out["vault"][0]["action"]["confirmed"], false);
+        // Everything else of the tile is kept, and other widgets get no flag.
+        assert_eq!(out["vault"][0]["action"]["rows"], data_tile(None)["rows"]);
+        assert!(out["pages"][1]["slots"]["8"]["action"].get("confirmed").is_none());
+    }
+
+    fn slot(id: &str, action: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "label": id, "showLabel": true, "fontSize": 13, "textColor": "#FFFFFF",
+            "bgColor": null, "bgOpacity": null, "iconPath": null, "badge": null, "accentColor": null,
+            "action": action
+        })
+    }
+
+    // What a newer version may write: a folder tile holding its own slots (one of them a data
+    // tile), a widget kind without metrics, and a multi tile with a step of an unknown type.
+    fn future_actions() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({
+                "type": "deck_folder", "name": "Tools", "depth": 1,
+                "slots": { "0": slot("in1", serde_json::json!({ "type": "url", "url": "https://example.com" })),
+                           "1": slot("in2", data_tile(Some(true))) },
+                "ratio": 0.5
+            }),
+            serde_json::json!({ "type": "widget", "kind": "graph", "series": [1, 2] }),
+            serde_json::json!({
+                "type": "multi",
+                "steps": [{ "action": { "type": "media", "command": "next" }, "delayMs": 0 },
+                          { "action": { "type": "macro", "keys": ["A"] }, "delayMs": 10 }]
+            }),
+        ]
+    }
+
+    #[test]
+    fn unknown_actions_load_without_a_reset_and_are_written_back_as_read() {
+        let dir = test_dir("unknown_actions");
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        let [folder, graph, multi] = future_actions();
+        json["pages"][0]["slots"]["0"] = slot("f", folder.clone());
+        json["pages"][0]["slots"]["1"] = slot("g", graph.clone());
+        json["pages"][0]["slots"]["2"] = slot("u", serde_json::json!({ "type": "url", "url": "https://a.b" }));
+        json["vault"] = serde_json::json!([slot("m", multi.clone())]);
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(backups_in(&dir, "corrupt").is_empty());
+        let slots = &cfg.pages[0].slots;
+        assert!(matches!(slots["0"].action, ButtonAction::Unsupported(_)));
+        assert!(matches!(slots["1"].action, ButtonAction::Unsupported(_)));
+        assert!(matches!(slots["2"].action, ButtonAction::Url { .. }));
+        assert!(matches!(cfg.vault[0].action, ButtonAction::Unsupported(_)));
+
+        save_config_to_dir(&dir, &cfg).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["pages"][0]["slots"]["0"]["action"], folder);
+        assert_eq!(saved["pages"][0]["slots"]["1"]["action"], graph);
+        assert_eq!(saved["vault"][0]["action"], multi);
+        assert_eq!(saved, json);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_known_actions_and_invalid_json_still_count_as_corrupt() {
+        // A known type with a wrong field, and an action without a type, still fail as before.
+        for bad in [
+            serde_json::json!({ "type": "url" }),
+            serde_json::json!({ "type": "page", "pageIndex": "two" }),
+            serde_json::json!({ "url": "https://a.b" }),
+            serde_json::json!({ "type": 5 }),
+        ] {
+            assert!(serde_json::from_value::<ButtonAction>(bad.clone()).is_err(), "{bad}");
+        }
+        let dir = test_dir("unknown_but_broken");
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("f", serde_json::json!({ "type": "page", "pageIndex": "two" }));
+        fs::write(dir.join("config.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+        let (_, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_some());
+        assert_eq!(backups_in(&dir, "corrupt").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_actions_never_run_and_imports_unconfirm_data_tiles_inside_them() {
+        let [folder, ..] = future_actions();
+        let action: ButtonAction = serde_json::from_value(folder.clone()).unwrap();
+        assert!(matches!(action, ButtonAction::Unsupported(_)));
+        let mut cfg = DeckConfig::default();
+        cfg.vault = vec![serde_json::from_value(slot("f", folder)).unwrap()];
+        unconfirm_data_tiles(&mut cfg);
+        let out = serde_json::to_value(&cfg).unwrap();
+        let inner = &out["vault"][0]["action"]["slots"]["1"]["action"];
+        assert_eq!(inner["confirmed"], false);
+        assert_eq!(inner["rows"], data_tile(None)["rows"]);
+        // Nothing else of the unknown tile changes.
+        assert_eq!(out["vault"][0]["action"]["slots"]["0"], future_actions()[0]["slots"]["0"]);
+        assert_eq!(out["vault"][0]["action"]["ratio"], 0.5);
     }
 
     #[test]

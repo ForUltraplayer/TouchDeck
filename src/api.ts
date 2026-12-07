@@ -1,4 +1,5 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { unwrapConfig, wrapConfig } from "./actionCompat";
 import type {
   AudioDeviceInfo,
   ButtonAction,
@@ -14,10 +15,19 @@ import type {
   UpdateInfo,
   VolumeState,
 } from "./types";
+import type {
+  DataCredentialInfo,
+  DataSourceDef,
+  DataTarget,
+  DataValueState,
+  FirewallStatus,
+  SourceProbe,
+} from "./dataTile";
 
 export const api = {
-  getConfig: () => invoke<DeckConfig>("get_config"),
-  saveConfig: (config: DeckConfig) => invoke<void>("save_config_cmd", { config }),
+  // Tiles from a newer version are wrapped on the way in and unwrapped on the way out (actionCompat.ts)
+  getConfig: () => invoke<DeckConfig>("get_config").then(wrapConfig),
+  saveConfig: (config: DeckConfig) => invoke<void>("save_config_cmd", { config: unwrapConfig(config) }),
   takeConfigNotice: () => invoke<string | null>("take_config_notice"),
   getSystemLanguage: () => invoke<string>("get_system_language"),
   getEnvInfo:() => invoke<EnvInfo>("get_env_info"),
@@ -38,11 +48,24 @@ export const api = {
     invoke<Record<string, StockTileState>>("get_stock_quotes", { targets }),
   // Rejects with a StockErrorKind
   searchStocks: (query: string) => invoke<StockSearchHit[]>("search_stocks", { query }),
+  // Cached values in the order of `targets`; the backend fetches each URL on its own schedule
+  getDataValues: (targets: DataTarget[]) => invoke<DataValueState[]>("get_data_values", { targets }),
+  getDataSources: () => invoke<DataSourceDef[]>("get_data_sources"),
+  probeDataSource: (source: string, baseUrl: string) =>
+    invoke<SourceProbe>("probe_data_source", { source, baseUrl }),
+  testDataUrl: (url: string, pointer: string, source?: string) =>
+    invoke<DataValueState>("test_data_url", { url, pointer, source: source ?? null }),
+  getDataCredentials: () => invoke<DataCredentialInfo[]>("get_data_credentials"),
+  // Empty username and password remove the stored entry; the password is never sent back
+  setDataCredentials: (port: number, username: string, password: string) =>
+    invoke<void>("set_data_credentials", { port, username, password }),
+  getFirewallStatus: (port: number) => invoke<FirewallStatus>("get_firewall_status", { port }),
+  // Adds or deletes the rule through the UAC prompt; read the status again either way
+  setFirewallBlock: (port: number, blocked: boolean) => invoke<void>("set_firewall_block", { port, blocked }),
   getVolumeState: () => invoke<VolumeState>("get_volume_state"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   getNowPlaying: () => invoke<NowPlayingInfo | null>("get_now_playing"),
-  getSystemStats: (includeTemp?: boolean) =>
-    invoke<SystemStats>("get_system_stats", { includeTemp: includeTemp ?? false }),
+  getSystemStats: () => invoke<SystemStats>("get_system_stats"),
   getRunningStatus: (procNames: string[]) =>
     invoke<RunningStatus>("get_running_status", { procNames }),
   setNoActivate: (enabled: boolean) => invoke<void>("set_no_activate", { enabled }),
@@ -87,8 +110,8 @@ export const api = {
   enablePortableMode: () => invoke<string>("enable_portable_mode"),
   importLaunchersJson: (path: string) => invoke<number>("import_launchers_json", { path }),
   exportConfigFile: (path: string, config: DeckConfig) =>
-    invoke<void>("export_config_file", { path, config }),
-  importConfigFile: (path: string) => invoke<DeckConfig>("import_config_file", { path }),
+    invoke<void>("export_config_file", { path, config: unwrapConfig(config) }),
+  importConfigFile: (path: string) => invoke<DeckConfig>("import_config_file", { path }).then(wrapConfig),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyUpdate: (downloadUrl: string) => invoke<void>("apply_update", { downloadUrl }),
 };

@@ -526,6 +526,402 @@ body,
   color: #94a3b8;
 }
 
+/* Data tiles */
+.widget-data-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.widget-data-icon {
+  vertical-align: -1px;
+  margin-right: 3px;
+}
+
+/* Login needed: the label keeps its line and the word wraps onto a hidden second line when the
+   tile is too narrow, leaving the key alone (the tooltip still names the status). */
+.widget-stat-auth .widget-k {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.widget-v-auth {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  min-width: 15px;
+  column-gap: 3px;
+  /* One line exactly (the 12px key), so nothing of a wrapped word shows below it */
+  height: 12px;
+  line-height: 12px;
+  color: #94a3b8;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.widget-v-auth .widget-data-icon {
+  margin-right: 0;
+}
+
+.data-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.data-confirm-title {
+  font-size: 12px;
+  color: #fde68a;
+  line-height: 1.45;
+}
+
+.data-url {
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+  color: #94a3b8;
+  word-break: break-all;
+}
+
+.data-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.data-switch-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 12px;
+  color: #fde68a;
+  line-height: 1.45;
+}
+
+.data-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #e2e8f0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.data-card-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.data-status {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.data-status-ok {
+  background: rgba(52, 211, 153, 0.18);
+  color: #6ee7b7;
+}
+
+.data-status-unreachable,
+.data-status-format,
+.data-status-invalid,
+.data-status-missing,
+.data-status-auth {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+}
+
+/* The global .hint-text break-all splits English and Japanese words mid-word in these sentences; long tokens still wrap */
+.data-source-box .hint-text {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.data-source-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.16);
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.data-source-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.data-source-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 72px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.data-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.data-warning {
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.data-warning p {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #fde68a;
+}
+
+.data-probe {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.data-auth {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+
+.data-auth input[type="password"] {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #111318;
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.data-error {
+  color: #fca5a5;
+}
+
+.data-fw-off {
+  color: #fcd34d;
+}
+
+.data-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.data-fold:hover {
+  color: #e2e8f0;
+}
+
+/* The sensor picker covers the whole editor card (header, body and footer) while open, so the
+   list is the only thing that scrolls. */
+.data-picker {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  background: #1b1e24;
+}
+
+.data-picker-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.data-picker-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px 12px;
+}
+
+/* Device tabs: an underlined row that scrolls sideways, unlike the type dropdown beside the search */
+.data-device-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.data-device-tab {
+  flex: none;
+  padding: 9px 10px 7px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: #94a3b8;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.data-device-tab:hover {
+  color: #e2e8f0;
+}
+
+.data-device-tab-on {
+  color: #e0f2fe;
+  border-bottom-color: #38bdf8;
+}
+
+.data-picker-search {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}
+
+.data-picker-search select {
+  width: auto;
+  max-width: 180px;
+}
+
+.data-row-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+/* Same width as the 14px trash icon button with 5px padding */
+.data-row-head-spacer {
+  width: 24px;
+}
+
+.data-row-colors {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.data-row-colors-key {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-right: 2px;
+}
+
+
+.data-open-picker {
+  align-self: flex-start;
+}
+
+.data-rows-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.check-pill.data-advanced {
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.data-sensor-group-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  margin-bottom: 2px;
+}
+
+.data-sensor {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.data-sensor-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-sensor-meta {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.data-row-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.data-row-fields {
+  display: grid;
+  grid-template-columns: 1.2fr 0.8fr 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
 .widget-track {
   font-size: 11px;
   font-weight: 600;
@@ -537,11 +933,70 @@ body,
   text-overflow: ellipsis;
 }
 
-.accent-row {
+.color-picker {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
-  height: 32px;
+  gap: 6px 7px;
+  min-height: 32px;
+}
+
+.color-picker-small {
+  gap: 5px 6px;
+  min-height: 0;
+}
+
+/* Beats .accent-dot, which comes later in this file */
+.color-picker-small .accent-dot {
+  width: 16px;
+  height: 16px;
+}
+
+/* The default swatch is an empty dot, outlined so it shows on the dark card */
+.color-swatch-default {
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.7);
+}
+
+/* No color: a crossed-out empty swatch */
+.color-swatch-none {
+  background: linear-gradient(135deg, transparent 45%, #f87171 45%, #f87171 55%, transparent 55%);
+}
+
+.color-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.color-custom input[type="color"] {
+  width: 30px;
+  height: 26px;
+  padding: 1px;
+}
+
+.color-picker-small .color-custom input[type="color"] {
+  width: 26px;
+  height: 22px;
+}
+
+input[type="text"].color-hex {
+  width: 84px;
+  height: 26px;
+  padding: 2px 6px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+}
+
+.color-picker-small input[type="text"].color-hex {
+  width: 76px;
+  height: 22px;
+  font-size: 11px;
+}
+
+/* Stays red while focused, over the blue focus border below */
+input[type="text"].color-hex.color-hex-invalid {
+  border-color: #f87171;
 }
 
 .accent-dot {
@@ -552,9 +1007,10 @@ body,
   cursor: pointer;
 }
 
+/* A ring outside the dot, visible on white and on the hollow default swatch too */
 .accent-dot-active {
-  border-color: #ffffff;
-  transform: scale(1.15);
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
 }
 
 .multi-list {
@@ -932,6 +1388,8 @@ body,
 }
 
 .modal-card {
+  /* Anchors the data tile's sensor picker, which covers the card */
+  position: relative;
   width: 100%;
   max-width: 500px;
   max-height: 100%;
@@ -1160,6 +1618,23 @@ input[type="range"] {
   text-align: center;
   font-size: 12px;
   color: #94a3b8;
+}
+
+/* A tile from a newer version: grey badge instead of the green status badge */
+.vol-badge.tile-unsupported-badge {
+  background: rgba(100, 116, 139, 0.25);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.editor-unsupported {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 8px;
+  padding: 8px 10px;
 }
 
 .hint-text {

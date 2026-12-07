@@ -1,0 +1,91 @@
+{
+  "id": "lhm",
+  "name": "LibreHardwareMonitor",
+  "shortName": "LHM",
+  "version": 1,
+  "requires": "LHM (LibreHardwareMonitor) 0.9.6+",
+  "homepage": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor",
+  "download": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest",
+  "setup": [
+    "source.lhm.setup1",
+    "source.lhm.setup2",
+    "source.lhm.setup3",
+    "source.lhm.setup4",
+    "source.lhm.setup5",
+    "source.lhm.setup6"
+  ],
+  "warnings": [
+    "source.lhm.warnLan",
+    "source.lhm.warnSave"
+  ],
+  "baseUrl": "http://127.0.0.1:8085",
+  "auth": "basic",
+  "health": "/data.json",
+  "list": {
+    "url": "/data.json",
+    "children": "Children",
+    "id": "SensorId",
+    "label": "Text",
+    "type": "Type",
+    "value": "Value",
+    "group": "HardwareId"
+  },
+  "value": {
+    "url": "/Sensor?action=Get&id={id}",
+    "pointer": "/value"
+  },
+  "devices": [
+    {
+      "key": "cpu",
+      "groups": [
+        "/amdcpu",
+        "/intelcpu",
+        "/genericcpu"
+      ]
+    },
+    {
+      "key": "gpu",
+      "groups": [
+        "/gpu-nvidia",
+        "/gpu-amd",
+        "/gpu-intel",
+        "/gpu-intel-integrated"
+      ]
+    },
+    {
+      "key": "memory",
+      "groups": [
+        "/ram",
+        "/vram",
+        "/memory"
+      ]
+    },
+    {
+      "key": "board",
+      "groups": [
+        "/motherboard",
+        "/lpc"
+      ]
+    },
+    {
+      "key": "storage",
+      "groups": [
+        "/nvme",
+        "/ssd",
+        "/hdd"
+      ]
+    },
+    {
+      "key": "network",
+      "groups": [
+        "/nic"
+      ]
+    },
+    {
+      "key": "battery",
+      "groups": [
+        "/battery"
+      ]
+    }
+  ]
+}

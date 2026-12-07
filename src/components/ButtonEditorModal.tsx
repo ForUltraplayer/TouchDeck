@@ -13,6 +13,16 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import StockSymbolSearch, { FIXED_STOCK_SYMBOLS, isFixedMarket, MARKET_LABEL_KEYS } from "./StockSymbolSearch";
+import { ColorPicker } from "./ColorPicker";
+import { DataTileEditor } from "./DataTileEditor";
+import {
+  BASIC_SOURCE,
+  dataSourceOf,
+  MANUAL_SOURCE,
+  rowsLostBySwitch,
+  switchHardwareSource,
+  type DataSourceDef,
+} from "../dataTile";
 import { LANGUAGES, translate, useI18n, type TKey } from "../i18n";
 import type {
   AudioDeviceInfo,
@@ -22,6 +32,9 @@ import type {
   MultiStep,
   StockMarket,
 } from "../types";
+
+// Widget kinds the editor offers (a data tile shows as sys_stats, the hardware kind)
+type WidgetKindChoice = "clock" | "sys_stats" | "now_playing" | "stock";
 
 interface Props {
   slotIndex: number;
@@ -55,8 +68,6 @@ const DEFAULT_NEW_ITEM = (label: string): ButtonItem => ({
     toggleMinimize: false,
   },
 });
-
-const ACCENT_PRESETS = ["#38BDF8", "#34D399", "#FBBF24", "#F472B6", "#A78BFA", "#F87171"];
 
 // A label still counts as untouched if it is the default of any language, so it survives a language switch
 const isDefaultLabel = (label: string) =>
@@ -108,6 +119,66 @@ export const ButtonEditorModal: React.FC<Props> = ({
   const [hotkeyText, setHotkeyText] = useState(() =>
     initialItem?.action.type === "hotkey" ? initialItem.action.keys.join(" + ") : "Ctrl + Shift + M"
   );
+
+  const [dataSources, setDataSources] = useState<DataSourceDef[]>([]);
+  // Hardware tile: the data source picked on its card (until then, the one its rows came from),
+  // and a source switch that would drop rows, waiting for a confirm
+  const [dataMode, setDataMode] = useState<string | null>(null);
+  const [pendingSource, setPendingSource] = useState<string | null>(null);
+  // Widget kind waiting for the user to accept that the data tile's rows go
+  const [pendingKind, setPendingKind] = useState<WidgetKindChoice | null>(null);
+
+  useEffect(() => {
+    api.getDataSources().then(setDataSources).catch(() => {});
+  }, []);
+
+  // The hardware kind shows sys_stats (the basic source) and data tiles as one type.
+  const widget = item.action.type === "widget" ? item.action : null;
+  const hwSource =
+    widget?.kind === "sys_stats"
+      ? BASIC_SOURCE
+      : widget?.kind === "data"
+        ? (dataMode ?? dataSourceOf(widget.rows ?? [], dataSources[0]?.id ?? ""))
+        : null;
+
+  const applyHardwareSource = (next: string) => {
+    if (!widget) return;
+    setPendingSource(null);
+    if (next !== BASIC_SOURCE) setDataMode(next);
+    setItem({ ...item, action: switchHardwareSource(widget, next) });
+  };
+
+  const pickHardwareSource = (next: string) => {
+    if (!widget || next === hwSource) return;
+    if (rowsLostBySwitch(widget, next) > 0) setPendingSource(next);
+    else applyHardwareSource(next);
+  };
+
+  const applyWidgetKind = (nextKind: WidgetKindChoice) => {
+    if (!widget) return;
+    setPendingSource(null);
+    setPendingKind(null);
+    const curMetrics = widget.metrics;
+    setItem({
+      ...item,
+      action: {
+        type: "widget",
+        kind: nextKind,
+        metrics:
+          nextKind === "sys_stats" ? (curMetrics && curMetrics.length > 0 ? curMetrics : ["cpu_pct", "ram_pct"]) : curMetrics,
+        ...(nextKind === "stock" ? { market: widget.market ?? "krx", symbol: widget.symbol ?? "005930" } : {}),
+      },
+    });
+  };
+
+  // Same rule as a source switch: a data tile's rows are not dropped without asking
+  const pickWidgetKind = (nextKind: WidgetKindChoice) => {
+    const lost = widget?.kind === "data" ? (widget.rows ?? []).length : 0;
+    if (lost > 0) {
+      setPendingSource(null);
+      setPendingKind(nextKind);
+    } else applyWidgetKind(nextKind);
+  };
 
   useEffect(() => {
     if (item.action.type === "audio_device") {
@@ -356,10 +427,15 @@ export const ButtonEditorModal: React.FC<Props> = ({
 
           <div className="field-row">
             <label>{t("editor.actionType")}</label>
+            {/* A tile from a newer version keeps its action: changing the type would drop it */}
             <select
               value={item.action.type}
+              disabled={item.action.type === "unsupported"}
               onChange={(e) => setActionType(e.target.value as ButtonAction["type"])}
             >
+              {item.action.type === "unsupported" && (
+                <option value="unsupported">{t("type.unsupported")}</option>
+              )}
               <option value="app">{t("type.app")}</option>
               <option value="folder">{t("type.folder")}</option>
               <option value="url">{t("type.url")}</option>
@@ -373,6 +449,12 @@ export const ButtonEditorModal: React.FC<Props> = ({
               <option value="widget">{t("type.widget")}</option>
             </select>
           </div>
+
+          {item.action.type === "unsupported" && (
+            <div className="editor-unsupported">
+              {t("editor.unsupported", { type: String(item.action.raw.type ?? "?") })}
+            </div>
+          )}
 
           {item.action.type === "app" && (
             <>
@@ -798,35 +880,72 @@ export const ButtonEditorModal: React.FC<Props> = ({
               <div className="field-row">
                 <label>{t("editor.widgetKind")}</label>
                 <select
-                  value={item.action.kind}
-                  onChange={(e) => {
-                    const nextKind = e.target.value as "clock" | "sys_stats" | "now_playing" | "stock";
-                    const cur = item.action as Extract<ButtonAction, { type: "widget" }>;
-                    const curMetrics = cur.metrics;
-                    setItem({
-                      ...item,
-                      action: {
-                        type: "widget",
-                        kind: nextKind,
-                        metrics:
-                          nextKind === "sys_stats"
-                            ? curMetrics && curMetrics.length > 0
-                              ? curMetrics
-                              : ["cpu_pct", "ram_pct"]
-                            : curMetrics,
-                        ...(nextKind === "stock"
-                          ? { market: cur.market ?? "krx", symbol: cur.symbol ?? "005930" }
-                          : {}),
-                      },
-                    });
-                  }}
+                  value={item.action.kind === "data" ? "sys_stats" : item.action.kind}
+                  onChange={(e) => pickWidgetKind(e.target.value as WidgetKindChoice)}
                 >
                   <option value="clock">{t("editor.widgetClock")}</option>
                   <option value="sys_stats">{t("editor.widgetSysStats")}</option>
                   <option value="now_playing">{t("editor.widgetNowPlaying")}</option>
                   <option value="stock">{t("editor.widgetStock")}</option>
                 </select>
+                {widget && pendingKind && (
+                  <div className="data-switch-confirm">
+                    <span>{t("data.kindLoses", { n: (widget.rows ?? []).length })}</span>
+                    <div className="inline-group">
+                      <button type="button" className="btn-secondary" onClick={() => setPendingKind(null)}>
+                        {t("common.cancel")}
+                      </button>
+                      <button type="button" className="btn-danger" onClick={() => applyWidgetKind(pendingKind)}>
+                        {t("data.switchConfirm")}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
+              {widget && hwSource !== null && (
+                <div className="field-row">
+                  <label>{t("data.sources")}</label>
+                  <div className="data-cards">
+                    {[
+                      { id: BASIC_SOURCE, name: t("data.sourceBasic") },
+                      ...dataSources.map((s) => ({ id: s.id, name: s.shortName ?? s.name })),
+                      { id: MANUAL_SOURCE, name: t("data.manual") },
+                    ].map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`data-card ${hwSource === c.id ? "data-card-active" : ""}`}
+                        aria-pressed={hwSource === c.id}
+                        onClick={() => pickHardwareSource(c.id)}
+                      >
+                        <span className="data-card-name">{c.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {pendingSource && (
+                    <div className="data-switch-confirm">
+                      <span>{t("data.switchLoses", { n: rowsLostBySwitch(widget, pendingSource) })}</span>
+                      <div className="inline-group">
+                        <button type="button" className="btn-secondary" onClick={() => setPendingSource(null)}>
+                          {t("common.cancel")}
+                        </button>
+                        <button type="button" className="btn-danger" onClick={() => applyHardwareSource(pendingSource)}>
+                          {t("data.switchConfirm")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              {item.action.kind === "data" && (
+                <DataTileEditor
+                  action={item.action}
+                  onChange={(action) => setItem({ ...item, action })}
+                  sources={dataSources}
+                  mode={hwSource ?? ""}
+                  textColor={item.textColor || "#FFFFFF"}
+                />
+              )}
               {item.action.kind === "stock" && (() => {
                 const act = item.action;
                 const market = act.market ?? "krx";
@@ -905,7 +1024,8 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   item.action.metrics && item.action.metrics.length > 0
                     ? item.action.metrics
                     : ["cpu_pct", "ram_pct"];
-                const opts: [string, TKey][] = [
+                // CPU temperature moved to data tiles in 0.3.6: offered only to clear an old selection.
+                const opts = ([
                   ["cpu_pct", "metric.cpuPct"],
                   ["cpu_clk", "metric.cpuClk"],
                   ["cpu_temp", "metric.cpuTemp"],
@@ -914,7 +1034,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   ["gpu_temp", "metric.gpuTemp"],
                   ["gpu_clk", "metric.gpuClk"],
                   ["vram_pct", "metric.vramPct"],
-                ];
+                ] as [string, TKey][]).filter(([key]) => key !== "cpu_temp" || selected.includes(key));
                 return (
                   <div className="field-row">
                     <label>{t("editor.metrics")}</label>
@@ -995,29 +1115,11 @@ export const ButtonEditorModal: React.FC<Props> = ({
             </div>
             <div>
               <label>{t("editor.accent")}</label>
-              <div className="accent-row">
-                {ACCENT_PRESETS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`accent-dot ${item.accentColor === c ? "accent-dot-active" : ""}`}
-                    style={{ backgroundColor: c }}
-                    onClick={() =>
-                      setItem({ ...item, accentColor: item.accentColor === c ? null : c })
-                    }
-                  />
-                ))}
-                {item.accentColor && (
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => setItem({ ...item, accentColor: null })}
-                    title={t("editor.accentClear")}
-                  >
-                    <X size={12} />
-                  </button>
-                )}
-              </div>
+              <ColorPicker
+                value={item.accentColor}
+                defaultSwatch={{ color: null, title: t("editor.accentClear") }}
+                onChange={(c) => setItem({ ...item, accentColor: c })}
+              />
             </div>
           </div>
 
@@ -1041,10 +1143,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
             </div>
             <div>
               <label>{t("editor.textColor")}</label>
-              <input
-                type="color"
+              <ColorPicker
                 value={item.textColor}
-                onChange={(e) => setItem({ ...item, textColor: e.target.value })}
+                onChange={(c) => c && setItem({ ...item, textColor: c })}
               />
             </div>
           </div>

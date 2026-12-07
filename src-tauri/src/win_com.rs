@@ -1,5 +1,5 @@
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED,
 };
 
 /// RAII guard for Win32 COM initialization that uninitializes only when
@@ -10,10 +10,6 @@ pub struct ComGuard(bool);
 impl ComGuard {
     pub fn sta() -> Self {
         Self::with_mode(COINIT_APARTMENTTHREADED)
-    }
-
-    pub fn mta() -> Self {
-        Self::with_mode(COINIT_MULTITHREADED)
     }
 
     fn with_mode(mode: COINIT) -> Self {
