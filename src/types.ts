@@ -118,6 +118,9 @@ export interface StockQuote {
   currency: string;
   // Minutes the source delays the quote by; 0 when realtime
   delayMinutes: number;
+  // Price from outside the regular session: NXT pre- or after-market of a Korean stock, or the
+  // overnight, pre- or after-market of a US stock; null for the regular price
+  session: "overnight" | "pre" | "after" | null;
   // Unix milliseconds of the last successful fetch
   fetchedAt: number;
 }

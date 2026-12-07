@@ -191,8 +191,22 @@ pub struct Quote {
     pub currency: String,
     /// Minutes the source delays the quote by (0 = realtime as far as the source says).
     pub delay_minutes: u32,
+    /// NXT session the price comes from; None for the regular (KRX) price.
+    pub session: Option<Session>,
     /// Unix milliseconds of the successful fetch.
     pub fetched_at: u64,
+}
+
+/// Session outside the regular one that the price comes from: NXT (Nextrade) pre-market
+/// (08:00-08:50; its last price stays until the KRX session opens) and after-market (15:30-20:00)
+/// of a Korean stock, or the overnight (21:00-04:00 ET, daytime in Korea), pre-market
+/// (04:00-09:30 ET) and after-market (16:00-20:00 ET) of a US stock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Session {
+    Overnight,
+    Pre,
+    After,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -275,6 +289,7 @@ struct RawQuote {
     change_pct: f64,
     currency: String,
     delay_minutes: u32,
+    session: Option<Session>,
 }
 
 fn delay_of(obj: &Value, pointer: &str) -> u32 {
@@ -318,7 +333,82 @@ fn parse_quote(body: &Value) -> Result<RawQuote, Failure> {
         currency,
         // KOSPI 200 futures carries the KOSPI venue's block here (0); NQcv1 says 10.
         delay_minutes: delay_of(d, "/stockExchangeType/delayTime"),
+        session: None,
     })
+}
+
+// Korean stocks traded on NXT carry its pre- and after-market trades in `overMarketPriceInfo`
+// while the top-level fields keep the KRX price (before 09:00 Naver's base price). While that
+// session is open its last trade replaces the KRX price, with Naver's change and rate as they are;
+// the block has its own sign code and no `...Raw` fields. ETFs and stocks not traded on NXT
+// carry the block as null, and a block that is closed or does not parse leaves the KRX price.
+// Live 2026-12-07: PRE_MARKET / OPEN from 08:00 and still at 09:00:13 with the 08:50 price after
+// the KRX session had opened (top-level marketStatus OPEN), then REGULAR_MARKET / OPEN with the
+// NXT main-market price from 09:02. After the KRX close (live 15:41) marketStatus stayed OPEN
+// (marketStatusDetailType "break") while the block said AFTER_MARKET / OPEN with the NXT trades.
+// So marketStatus alone cannot tell a stale block from a live one; with the times it can: an open
+// block is dropped only while marketStatus is OPEN and its localTradedAt is older than the
+// top-level one (09:00:13 had 08:50:00 against 09:00:26). Before the KRX open the top-level time
+// follows the response, so from 08:50 to 09:00 the block's frozen 08:50 price stays (live 08:52).
+// The domestic block's time also follows the response while its session trades.
+// Without both times the fallback is marketStatus: an after-market block is taken whatever it
+// says, a pre-market or overnight block only while it is not OPEN.
+// US stocks carry the same block: live 2026-12-07 13:00-13:25 KST, OVERNIGHT / OPEN with realtime
+// trades (delayTime 0) while marketStatus was CLOSE and the top level held Friday's close; the
+// change is against that close. Their pre- and after-market are assumed to differ only in
+// tradingSessionType, as in Naver's web front end; the polling host leaves out the `...Raw`
+// fields the stock/basic host adds.
+fn apply_over_market(body: &Value, raw: RawQuote) -> RawQuote {
+    let traded_at = |v: &Value| v.get("localTradedAt").and_then(Value::as_str).and_then(iso_micros);
+    let top = body.pointer("/datas/0").filter(|d| d.is_object());
+    let regular_open = top.and_then(|d| d.get("marketStatus")).and_then(Value::as_str) == Some("OPEN");
+    let top_at = top.and_then(traded_at);
+    let over = |o: &Value| -> Option<RawQuote> {
+        if o.get("overMarketStatus")?.as_str()? != "OPEN" {
+            return None;
+        }
+        let session = match o.get("tradingSessionType")?.as_str()? {
+            "OVERNIGHT" => Session::Overnight,
+            "PRE_MARKET" => Session::Pre,
+            "AFTER_MARKET" => Session::After,
+            _ => return None,
+        };
+        let current = match (top_at, traded_at(o)) {
+            (Some(top), Some(at)) => !regular_open || at >= top,
+            _ => session == Session::After || !regular_open,
+        };
+        if !current {
+            return None;
+        }
+        let sign = o.pointer("/compareToPreviousPrice/code").and_then(Value::as_str);
+        Some(RawQuote {
+            price: first_num(o, &["overPriceRaw", "overPrice"]).filter(|p| *p > 0.0)?,
+            change: signed(sign, first_num(o, &["compareToPreviousClosePriceRaw", "compareToPreviousClosePrice"])?),
+            change_pct: signed(sign, first_num(o, &["fluctuationsRatioRaw", "fluctuationsRatio"])?),
+            session: Some(session),
+            ..raw.clone()
+        })
+    };
+    body.pointer("/datas/0/overMarketPriceInfo").and_then(over).unwrap_or(raw)
+}
+
+// Unix microseconds of an ISO 8601 time with a UTC offset, as Naver writes localTradedAt
+// ("2026-12-07T15:41:46.733459+09:00", "2026-12-06T23:25:04-05:00"); None for any other form.
+fn iso_micros(text: &str) -> Option<i64> {
+    let (date, rest) = text.trim().split_once('T')?;
+    let mut ymd = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, mo, d) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    let (time, offset) = rest.split_at(rest.rfind(['+', '-'])?);
+    let (oh, om) = offset[1..].split_once(':')?;
+    let offset = (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60) * if offset.starts_with('-') { -1 } else { 1 };
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut parts = hms.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (h, mi, sec) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let micros = format!("{frac:0<6}")[..6].parse::<i64>().ok()?;
+    Some((days_from_civil(y, mo as u32, d as u32) * 86400 + h * 3600 + mi * 60 + sec - offset) * 1_000_000 + micros)
 }
 
 // Exchange rates and energy come from the market index API: change without a Raw field, the
@@ -353,6 +443,7 @@ fn parse_market_index(body: &Value, market: Market) -> Result<RawQuote, Failure>
         change_pct: signed(sign, change_pct),
         currency: d.get("unit").and_then(Value::as_str).unwrap_or("").to_string(),
         delay_minutes: delay_of(d, "/delayTime").max(delay_of(d, "/stockExchangeType/delayTime")),
+        session: None,
     })
 }
 
@@ -379,6 +470,7 @@ fn parse_upbit(body: &Value) -> Result<HashMap<String, Result<RawQuote, Failure>
                     change_pct: num(t, "signed_change_rate").ok_or_else(|| field("signed_change_rate"))? * 100.0,
                     currency: "KRW".into(),
                     delay_minutes: 0,
+                    session: None,
                 })
             })();
             Some((symbol, quote))
@@ -502,11 +594,17 @@ fn us_eastern_offset(utc: i64) -> i64 {
 }
 
 // Regular session plus a short grace period so the closing price is picked up, weekdays only:
-// - KRX stocks and indices 09:00-15:30 KST (+10 min)
+// - Korean stocks 08:00-20:00 KST (+10 min): NXT pre-market, the KRX session and NXT
+//   after-market; ETFs share the market code and are polled the same way
+// - Korean indices 09:00-15:30 KST (+10 min)
 // - KOSPI 200 futures 08:45-15:45 KST (+10 min); the night session is not polled as open
 // - exchange rate 09:00-02:00 KST next day (+10 min), the onshore won market's hours; Hana
 //   Bank's posting rounds themselves were not confirmed
-// - US stocks and indices 09:30-16:00 Eastern (+10 min)
+// - US stocks Sunday 21:00 to Friday 20:00 Eastern (+10 min), with a daily break 20:00-21:00:
+//   the overnight (21:00-04:00), pre-market (04:00-09:30), regular (09:30-16:00) and
+//   after-market (16:00-20:00) sessions, as Naver's marketOperatingTimeInfo gave them on
+//   2026-12-07 (stock/basic host only; the polling host the quotes come from does not carry it)
+// - US indices 09:30-16:00 Eastern (+10 min)
 // - CME Globex futures (Nasdaq 100, WTI) Sunday 17:00 to Friday 16:00 Central (+10 min), with a
 //   daily break 16:00-17:00 Central
 // - crypto always
@@ -516,10 +614,12 @@ fn session_open(market: Market, utc: i64) -> bool {
     let (offset, open, close) = match market {
         Market::Crypto => return true,
         Market::Ufut | Market::Energy => return globex_open(utc),
-        Market::Krx | Market::Kidx => (KST, 9 * 60, 15 * 60 + 40),
+        Market::Nas | Market::Nys | Market::Ams => return us_stock_open(utc),
+        Market::Krx => (KST, 8 * 60, 20 * 60 + 10),
+        Market::Kidx => (KST, 9 * 60, 15 * 60 + 40),
         Market::Kfut => (KST, 8 * 60 + 45, 15 * 60 + 55),
         Market::Fx => (KST, 9 * 60, 24 * 60 + 2 * 60 + 10),
-        Market::Nas | Market::Nys | Market::Ams | Market::Uidx => (us_eastern_offset(utc), 9 * 60 + 30, 16 * 60 + 10),
+        Market::Uidx => (us_eastern_offset(utc), 9 * 60 + 30, 16 * 60 + 10),
     };
     let local = utc + offset;
     let day = local.div_euclid(86400);
@@ -531,9 +631,17 @@ fn session_open(market: Market, utc: i64) -> bool {
 
 fn globex_open(utc: i64) -> bool {
     // Central time is Eastern minus one hour, with the same DST dates.
-    let local = utc + us_eastern_offset(utc) - 3600;
+    weekly_open(utc + us_eastern_offset(utc) - 3600, 17 * 60, 16 * 60 + 10)
+}
+
+fn us_stock_open(utc: i64) -> bool {
+    weekly_open(utc + us_eastern_offset(utc), 21 * 60, 20 * 60 + 10)
+}
+
+// A week that opens Sunday at `resume` and closes Friday at `pause` (local minutes), with a daily
+// break from `pause` to `resume`.
+fn weekly_open(local: i64, resume: i64, pause: i64) -> bool {
     let minute = local.rem_euclid(86400) / 60;
-    let (resume, pause) = (17 * 60, 16 * 60 + 10);
     match weekday(local.div_euclid(86400)) {
         0 => minute >= resume,
         1..=4 => !(pause..resume).contains(&minute),
@@ -660,6 +768,7 @@ fn to_quote(market: Market, raw: RawQuote) -> Quote {
         decimals: if matches!(market, Market::Krx | Market::Crypto) { 0 } else { 2 },
         currency,
         delay_minutes: raw.delay_minutes,
+        session: raw.session,
         fetched_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -673,6 +782,8 @@ fn fetch_quote(ticker: &Ticker) -> Result<Quote, Failure> {
     let body = http_get_json(host, &path)?;
     let raw = match ticker.market {
         Market::Fx | Market::Energy => parse_market_index(&body, ticker.market)?,
+        // US indices and futures have no such block.
+        Market::Krx | Market::Nas | Market::Nys | Market::Ams => apply_over_market(&body, parse_quote(&body)?),
         _ => parse_quote(&body)?,
     };
     Ok(to_quote(ticker.market, raw))
@@ -931,29 +1042,52 @@ mod tests {
     }
 
     #[test]
-    fn krx_session_is_weekday_0900_to_1540_kst() {
-        // Mon 2026-12-07 in KST = UTC + 9.
-        assert!(!session_open(Market::Krx, utc(2026, 12, 6, 23, 59))); // 08:59 KST
-        assert!(session_open(Market::Krx, utc(2026, 12, 7, 0, 0))); // 09:00 KST
-        assert!(session_open(Market::Krx, utc(2026, 12, 7, 6, 39))); // 15:39 KST
-        assert!(!session_open(Market::Krx, utc(2026, 12, 7, 6, 40))); // 15:40 KST
+    fn krx_session_is_weekday_0800_to_2010_kst() {
+        // Mon 2026-12-07 in KST = UTC + 9; NXT pre-market opens at 08:00, after-market ends 20:00.
+        assert!(!session_open(Market::Krx, utc(2026, 12, 6, 22, 59))); // 07:59 KST
+        assert!(session_open(Market::Krx, utc(2026, 12, 6, 23, 0))); // 08:00 KST
+        assert!(session_open(Market::Krx, utc(2026, 12, 7, 6, 40))); // 15:40 KST
+        assert!(session_open(Market::Krx, utc(2026, 12, 7, 11, 9))); // 20:09 KST
+        assert!(!session_open(Market::Krx, utc(2026, 12, 7, 11, 10))); // 20:10 KST
         // Saturday 2026-12-05 10:00 KST.
         assert!(!session_open(Market::Krx, utc(2026, 12, 5, 1, 0)));
     }
 
     #[test]
-    fn us_session_follows_eastern_time_and_dst() {
+    fn us_index_session_follows_eastern_time_and_dst() {
         // Winter (EST, UTC-5): 09:30 ET = 14:30 UTC.
-        assert!(!session_open(Market::Nas, utc(2026, 12, 7, 14, 29)));
-        assert!(session_open(Market::Nas, utc(2026, 12, 7, 14, 30)));
-        assert!(session_open(Market::Nys, utc(2026, 12, 7, 21, 9))); // 16:09 ET
-        assert!(!session_open(Market::Ams, utc(2026, 12, 7, 21, 10))); // 16:10 ET
+        assert!(!session_open(Market::Uidx, utc(2026, 12, 7, 14, 29)));
+        assert!(session_open(Market::Uidx, utc(2026, 12, 7, 14, 30)));
+        assert!(session_open(Market::Uidx, utc(2026, 12, 7, 21, 9))); // 16:09 ET
+        assert!(!session_open(Market::Uidx, utc(2026, 12, 7, 21, 10))); // 16:10 ET
         // Summer (EDT, UTC-4): 09:30 ET = 13:30 UTC.
-        assert!(session_open(Market::Nas, utc(2026, 7, 15, 13, 30)));
-        assert!(!session_open(Market::Nas, utc(2026, 7, 15, 13, 29)));
-        // Friday evening ET is already Saturday in UTC, and still a session.
-        assert!(session_open(Market::Nas, utc(2026, 12, 11, 20, 0)));
-        assert!(!session_open(Market::Nas, utc(2026, 12, 12, 15, 0))); // Saturday
+        assert!(session_open(Market::Uidx, utc(2026, 7, 15, 13, 30)));
+        assert!(!session_open(Market::Uidx, utc(2026, 7, 15, 13, 29)));
+        // Friday afternoon ET; Saturday stays closed.
+        assert!(session_open(Market::Uidx, utc(2026, 12, 11, 20, 0)));
+        assert!(!session_open(Market::Uidx, utc(2026, 12, 12, 15, 0)));
+    }
+
+    #[test]
+    fn us_stock_sessions_run_from_sunday_overnight_to_friday_after_market() {
+        // Winter (EST, UTC-5). Sunday 2026-12-06 21:00 ET = Monday 02:00 UTC opens the week.
+        assert!(!session_open(Market::Nas, utc(2026, 12, 7, 1, 59))); // Sun 20:59 ET
+        assert!(session_open(Market::Nas, utc(2026, 12, 7, 2, 0))); // Sun 21:00 ET overnight
+        // Monday 13:20 KST (Sun 23:20 ET), when the overnight quotes were captured.
+        assert!(session_open(Market::Nys, utc(2026, 12, 7, 4, 20)));
+        assert!(session_open(Market::Ams, utc(2026, 12, 7, 14, 29))); // Mon 09:29 ET pre-market
+        // Daily break: after-market ends 20:00 ET (+10 min), overnight resumes 21:00 ET.
+        assert!(session_open(Market::Nas, utc(2026, 12, 8, 1, 9))); // Mon 20:09 ET
+        assert!(!session_open(Market::Nas, utc(2026, 12, 8, 1, 10))); // Mon 20:10 ET
+        assert!(session_open(Market::Nas, utc(2026, 12, 8, 2, 0))); // Mon 21:00 ET
+        // Friday 20:10 ET closes the week; Saturday and Sunday daytime stay closed.
+        assert!(session_open(Market::Nas, utc(2026, 12, 12, 1, 9))); // Fri 20:09 ET
+        assert!(!session_open(Market::Nas, utc(2026, 12, 12, 1, 10))); // Fri 20:10 ET
+        assert!(!session_open(Market::Nas, utc(2026, 12, 12, 15, 0))); // Sat 10:00 ET
+        assert!(!session_open(Market::Nas, utc(2026, 12, 13, 15, 0))); // Sun 10:00 ET
+        // Summer (EDT, UTC-4): Sunday 2026-07-12 21:00 ET = Monday 01:00 UTC.
+        assert!(!session_open(Market::Nas, utc(2026, 7, 13, 0, 59)));
+        assert!(session_open(Market::Nas, utc(2026, 7, 13, 1, 0)));
     }
 
     #[test]
@@ -1005,6 +1139,7 @@ mod tests {
                 change_pct: -5.02,
                 currency: "KRW".into(),
                 delay_minutes: 0,
+                session: None,
             }
         );
         assert_eq!(
@@ -1016,6 +1151,7 @@ mod tests {
                 change_pct: -0.28,
                 currency: "USD".into(),
                 delay_minutes: 0,
+                session: None,
             }
         );
     }
@@ -1043,6 +1179,258 @@ mod tests {
         let mut flat = aapl_body();
         flat["datas"][0]["compareToPreviousPrice"]["code"] = json!("3");
         assert_eq!(parse_quote(&flat).unwrap().change, 0.0);
+    }
+
+    // Trimmed from the live response of /api/realtime/domestic/stock/005930 during the NXT
+    // pre-market (2026-12-07 08:09 KST): the top level holds Naver's base price, 188,800, which is
+    // not Friday's KRX close (190,900); the block's change is against the same base.
+    fn krx_pre_market_body() -> Value {
+        json!({"pollingInterval": 7000, "datas": [{
+            "itemCode": "005930", "stockName": "삼성전자",
+            "closePrice": "188,800", "compareToPreviousClosePrice": "0",
+            "compareToPreviousPrice": {"code": "3", "text": "보합", "name": "UNCHANGED"},
+            "fluctuationsRatio": "0.00", "marketStatus": "PREOPEN",
+            "localTradedAt": "2026-12-07T08:09:15.546083+09:00",
+            "overMarketPriceInfo": {
+                "tradingSessionType": "PRE_MARKET", "overMarketStatus": "OPEN",
+                "overPrice": "192,300", "openPrice": "191,000", "highPrice": "193,000", "lowPrice": "190,500",
+                "compareToPreviousPrice": {"code": "2", "text": "상승", "name": "RISING"},
+                "compareToPreviousClosePrice": "3,500", "fluctuationsRatio": "1.85",
+                "localTradedAt": "2026-12-07T08:09:15.546097+09:00"},
+            "integratedPriceInfo": {"openPrice": "191,000", "highPrice": "193,000", "lowPrice": "190,500",
+                "accumulatedTradingVolumeRaw": "673802"},
+            "currencyType": {"code": "KRW", "text": "Republic of Korea won", "name": "KRW"},
+            "marketSessionType": null,
+            "closePriceRaw": "188800", "compareToPreviousClosePriceRaw": "0", "fluctuationsRatioRaw": "0.00"}],
+            "time": "20261207080915"})
+    }
+
+    fn with_over_market(body: Value) -> RawQuote {
+        apply_over_market(&body, parse_quote(&body).unwrap())
+    }
+
+    #[test]
+    fn nxt_pre_market_price_replaces_the_base_price() {
+        assert_eq!(
+            with_over_market(krx_pre_market_body()),
+            RawQuote {
+                name: "삼성전자".into(),
+                price: 192300.0,
+                change: 3500.0,
+                change_pct: 1.85,
+                currency: "KRW".into(),
+                delay_minutes: 0,
+                session: Some(Session::Pre),
+            }
+        );
+        // Falling trades go down by the block's own sign code.
+        let mut down = krx_pre_market_body();
+        let over = &mut down["datas"][0]["overMarketPriceInfo"];
+        over["compareToPreviousPrice"]["code"] = json!("5");
+        over["overPrice"] = json!("185,000");
+        let q = with_over_market(down);
+        assert_eq!((q.price, q.change, q.change_pct), (185000.0, -3500.0, -1.85));
+    }
+
+    // Trimmed from the live response of /api/realtime/domestic/stock/005930 during the NXT
+    // after-market (2026-12-07 15:41 KST): the top level holds the KRX close and still says OPEN.
+    fn krx_after_market_body() -> Value {
+        json!({"pollingInterval": 7000, "datas": [{
+            "itemCode": "005930", "stockName": "삼성전자",
+            "closePrice": "185,500", "compareToPreviousClosePrice": "-3,300",
+            "compareToPreviousPrice": {"code": "5", "text": "하락", "name": "FALLING"},
+            "fluctuationsRatio": "-1.75", "marketStatus": "OPEN", "marketStatusDetailType": "break",
+            "localTradedAt": "2026-12-07T15:30:00+09:00",
+            "overMarketPriceInfo": {
+                "tradingSessionType": "AFTER_MARKET", "overMarketStatus": "OPEN", "overPrice": "185,800",
+                "compareToPreviousPrice": {"code": "5", "text": "하락", "name": "FALLING"},
+                "compareToPreviousClosePrice": "-3,000", "fluctuationsRatio": "-1.59",
+                "localTradedAt": "2026-12-07T15:41:46.733459+09:00"},
+            "currencyType": {"code": "KRW", "text": "Republic of Korea won", "name": "KRW"},
+            "marketSessionType": "regularMarket",
+            "closePriceRaw": "185500", "compareToPreviousClosePriceRaw": "-3300", "fluctuationsRatioRaw": "-1.75"}],
+            "time": "20261207154133"})
+    }
+
+    #[test]
+    fn nxt_after_market_price_replaces_the_krx_close_while_marketstatus_stays_open() {
+        let q = with_over_market(krx_after_market_body());
+        assert_eq!((q.price, q.change, q.change_pct, q.session), (185800.0, -3000.0, -1.59, Some(Session::After)));
+        // A closed after-market block (assumed after 20:00) leaves the KRX close.
+        let mut closed = krx_after_market_body();
+        closed["datas"][0]["overMarketPriceInfo"]["overMarketStatus"] = json!("CLOSE");
+        let q = with_over_market(closed);
+        assert_eq!((q.price, q.session), (185500.0, None));
+    }
+
+    // Trimmed from the live response of /api/realtime/domestic/stock/005930 at 09:00:13 KST: the
+    // KRX session had opened while the block still held the 08:50 pre-market price as OPEN.
+    fn krx_opening_body() -> Value {
+        json!({"pollingInterval": 7000, "datas": [{
+            "itemCode": "005930", "stockName": "삼성전자",
+            "closePrice": "193,500", "compareToPreviousClosePrice": "4,700",
+            "compareToPreviousPrice": {"code": "2", "text": "상승", "name": "RISING"},
+            "fluctuationsRatio": "2.49", "marketStatus": "OPEN", "marketStatusDetailType": "open",
+            "localTradedAt": "2026-12-07T09:00:26.005314+09:00",
+            "overMarketPriceInfo": {
+                "tradingSessionType": "PRE_MARKET", "overMarketStatus": "OPEN", "overPrice": "193,700",
+                "compareToPreviousPrice": {"code": "2", "text": "상승", "name": "RISING"},
+                "compareToPreviousClosePrice": "4,900", "fluctuationsRatio": "2.60",
+                "localTradedAt": "2026-12-07T08:50:00.000000+09:00"},
+            "currencyType": {"code": "KRW", "text": "Republic of Korea won", "name": "KRW"},
+            "marketSessionType": "regularMarket",
+            "closePriceRaw": "193500", "compareToPreviousClosePriceRaw": "4700", "fluctuationsRatioRaw": "2.49"}],
+            "time": "20261207090013"})
+    }
+
+    #[test]
+    fn frozen_pre_market_price_stays_until_the_krx_open() {
+        // Live 08:52:54 KST: the pre-market had closed at 08:50 but the block still said OPEN, and
+        // the top-level time followed the response.
+        let mut body = krx_opening_body();
+        let d = &mut body["datas"][0];
+        d["marketStatus"] = json!("PREOPEN");
+        d["marketStatusDetailType"] = json!("preopen");
+        d["localTradedAt"] = json!("2026-12-07T08:52:54.178836+09:00");
+        d["closePriceRaw"] = json!("188800");
+        d["compareToPreviousClosePriceRaw"] = json!("0");
+        d["fluctuationsRatioRaw"] = json!("0.00");
+        let q = with_over_market(body);
+        assert_eq!((q.price, q.change, q.session), (193700.0, 4900.0, Some(Session::Pre)));
+    }
+
+    #[test]
+    fn stale_pre_market_block_gives_way_to_the_opened_krx_session() {
+        let q = with_over_market(krx_opening_body());
+        assert_eq!((q.price, q.change, q.session), (193500.0, 4700.0, None));
+        // From 09:02 the block said REGULAR_MARKET, which is never taken.
+        let mut main = krx_opening_body();
+        main["datas"][0]["overMarketPriceInfo"]["tradingSessionType"] = json!("REGULAR_MARKET");
+        main["datas"][0]["overMarketPriceInfo"]["localTradedAt"] = json!("2026-12-07T09:05:27.330309+09:00");
+        assert_eq!(with_over_market(main).session, None);
+    }
+
+    #[test]
+    fn without_both_times_marketstatus_decides() {
+        let drop_time = |mut body: Value, at: &str| {
+            body.pointer_mut(at).unwrap().as_object_mut().unwrap().remove("localTradedAt");
+            with_over_market(body)
+        };
+        // OPEN hides a pre-market block but not an after-market one.
+        assert_eq!(drop_time(krx_opening_body(), "/datas/0").session, None);
+        assert_eq!(drop_time(krx_opening_body(), "/datas/0/overMarketPriceInfo").session, None);
+        assert_eq!(drop_time(krx_after_market_body(), "/datas/0").session, Some(Session::After));
+        assert_eq!(drop_time(krx_pre_market_body(), "/datas/0").session, Some(Session::Pre));
+        // An unparsable time counts as missing.
+        let mut odd = krx_opening_body();
+        odd["datas"][0]["localTradedAt"] = json!("20261207090026");
+        assert_eq!(with_over_market(odd).session, None);
+        let mut odd = krx_after_market_body();
+        odd["datas"][0]["overMarketPriceInfo"]["localTradedAt"] = json!("soon");
+        assert_eq!(with_over_market(odd).session, Some(Session::After));
+    }
+
+    #[test]
+    fn parses_naver_trade_times() {
+        assert_eq!(iso_micros("1970-01-01T09:00:00+09:00"), Some(0));
+        assert_eq!(iso_micros("1970-01-01T00:00:01.5+00:00"), Some(1_500_000));
+        // 08:09 pre-market: the block time is 14 microseconds after the top-level one.
+        let top = iso_micros("2026-12-07T08:09:15.546083+09:00").unwrap();
+        assert_eq!(iso_micros("2026-12-07T08:09:15.546097+09:00").unwrap() - top, 14);
+        // The same instant in New York and Seoul.
+        assert_eq!(iso_micros("2026-12-06T23:25:04-05:00"), iso_micros("2026-12-07T13:25:04+09:00"));
+        for bad in ["", "2026-12-07", "2026-12-07T09:00:26", "2026-12-07T09:00:26Z", "2026-13-07T09:00:00+09:00", "2026-12-07T09:00:00.x+09:00"] {
+            assert_eq!(iso_micros(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn krx_price_stays_without_an_open_nxt_session() {
+        let regular = parse_quote(&krx_pre_market_body()).unwrap();
+        assert_eq!((regular.price, regular.change, regular.session), (188800.0, 0.0, None));
+        let with = |edit: &dyn Fn(&mut Value)| {
+            let mut body = krx_pre_market_body();
+            edit(&mut body["datas"][0]);
+            with_over_market(body)
+        };
+        // Session closed, NXT main market (live from 09:02), null block (ETFs, stocks not on NXT),
+        // missing block (indices), and an open block without a trade yet.
+        for q in [
+            with(&|d| d["overMarketPriceInfo"]["overMarketStatus"] = json!("CLOSE")),
+            with(&|d| d["overMarketPriceInfo"]["tradingSessionType"] = json!("REGULAR_MARKET")),
+            with(&|d| d["overMarketPriceInfo"] = Value::Null),
+            with(&|d| {
+                d.as_object_mut().unwrap().remove("overMarketPriceInfo");
+            }),
+            with(&|d| d["overMarketPriceInfo"]["overPrice"] = json!("-")),
+            with(&|d| {
+                d["overMarketPriceInfo"].as_object_mut().unwrap().remove("fluctuationsRatio");
+            }),
+        ] {
+            assert_eq!(q, regular);
+        }
+        assert_eq!(with_over_market(kospi_body()).session, None);
+        // The session reaches the quote the UI gets.
+        assert_eq!(to_quote(Market::Krx, with_over_market(krx_pre_market_body())).session, Some(Session::Pre));
+        assert_eq!(serde_json::to_value(Session::After).unwrap(), json!("after"));
+    }
+
+    // Trimmed from the live batch response of /api/realtime/worldstock/stock/NVDA.O,...,KO during
+    // the US overnight session (2026-12-07 13:25 KST = 23:25 ET Sunday); pollingInterval 7000.
+    fn us_overnight_body(code: &str) -> Value {
+        let (name, exch, close, close_chg, close_pct, close_sign, over, chg, pct, sign, at) = match code {
+            "KO" => ("코카콜라", "NYS", "95.72", "0.87", "0.92", "2", "95.87", "0.15", "0.15", "2", "2026-12-06T23:08:33-05:00"),
+            _ => ("엔비디아", "NSQ", "138.81", "-11.76", "-7.81", "5", "136.14", "-2.67", "-1.92", "5", "2026-12-06T23:25:04-05:00"),
+        };
+        let word = |c: &str| if c == "2" { "RISING" } else { "FALLING" };
+        json!({"pollingInterval": 7000, "datas": [{
+            "reutersCode": code, "stockName": name,
+            "stockExchangeType": {"code": exch, "zoneId": "EST5EDT", "delayTime": 0, "startTime": "0930", "endTime": "1600"},
+            "closePrice": close, "compareToPreviousClosePrice": close_chg,
+            "compareToPreviousPrice": {"code": close_sign, "name": word(close_sign)},
+            "fluctuationsRatio": close_pct, "marketStatus": "CLOSE", "localTradedAt": "2026-12-04T16:00:00-05:00",
+            "overMarketPriceInfo": {"tradingSessionType": "OVERNIGHT", "overMarketStatus": "OPEN", "overPrice": over,
+                "compareToPreviousPrice": {"code": sign, "name": word(sign)},
+                "compareToPreviousClosePrice": chg, "fluctuationsRatio": pct, "localTradedAt": at},
+            "currencyType": {"code": "USD", "text": "US dollar", "name": "USD"},
+            "closePriceRaw": close, "compareToPreviousClosePriceRaw": close_chg, "fluctuationsRatioRaw": close_pct}],
+            "time": "20261207132511"})
+    }
+
+    #[test]
+    fn us_overnight_price_replaces_the_previous_close() {
+        let q = with_over_market(us_overnight_body("NVDA.O"));
+        assert_eq!(
+            (q.name.as_str(), q.price, q.change, q.change_pct, q.session, q.delay_minutes),
+            ("엔비디아", 136.14, -2.67, -1.92, Some(Session::Overnight), 0)
+        );
+        // NYSE: the change is against Friday's close (95.87 - 95.72).
+        let q = with_over_market(us_overnight_body("KO"));
+        assert_eq!((q.price, q.change, q.change_pct, q.session), (95.87, 0.15, 0.15, Some(Session::Overnight)));
+        // The stock/basic host adds Raw fields, which win over the formatted ones.
+        let mut raw = us_overnight_body("NVDA.O");
+        raw["datas"][0]["overMarketPriceInfo"]["overPriceRaw"] = json!("136.48");
+        assert_eq!(with_over_market(raw).price, 136.48);
+        // Pre- and after-market: same block, other tradingSessionType [assumed].
+        for (kind, session) in [("PRE_MARKET", Session::Pre), ("AFTER_MARKET", Session::After)] {
+            let mut body = us_overnight_body("NVDA.O");
+            body["datas"][0]["overMarketPriceInfo"]["tradingSessionType"] = json!(kind);
+            assert_eq!(with_over_market(body).session, Some(session));
+        }
+        // A regular-session trade newer than the block, and a closed block, keep the regular price.
+        let mut regular = us_overnight_body("NVDA.O");
+        regular["datas"][0]["marketStatus"] = json!("OPEN");
+        regular["datas"][0]["localTradedAt"] = json!("2026-12-07T09:31:00-05:00");
+        assert_eq!(with_over_market(regular).price, 138.81);
+        // A weekday night whose marketStatus lingers OPEN still shows the newer overnight trade
+        // [assumed; only a Sunday night was observed].
+        let mut lingering = us_overnight_body("NVDA.O");
+        lingering["datas"][0]["marketStatus"] = json!("OPEN");
+        assert_eq!(with_over_market(lingering).session, Some(Session::Overnight));
+        let mut closed = us_overnight_body("KO");
+        closed["datas"][0]["overMarketPriceInfo"]["overMarketStatus"] = json!("CLOSE");
+        assert_eq!(with_over_market(closed).session, None);
+        assert_eq!(serde_json::to_value(Session::Overnight).unwrap(), json!("overnight"));
     }
 
     #[test]
@@ -1118,6 +1506,7 @@ mod tests {
     #[test]
     fn sessions_of_index_futures_and_exchange_rate() {
         // Mon 2026-12-07 in KST = UTC + 9.
+        assert!(!session_open(Market::Kidx, utc(2026, 12, 6, 23, 0))); // 08:00 KST, no NXT hours
         assert!(session_open(Market::Kidx, utc(2026, 12, 7, 0, 0))); // 09:00 KST
         assert!(!session_open(Market::Kidx, utc(2026, 12, 7, 6, 40))); // 15:40 KST
         assert!(!session_open(Market::Kfut, utc(2026, 12, 6, 23, 44))); // 08:44 KST
@@ -1225,6 +1614,7 @@ mod tests {
                 change_pct: 0.0,
                 currency: "KRW".into(),
                 delay_minutes: 0,
+                session: None,
             }
         );
         // The yen rate is per 100 yen, which only fullName says.
@@ -1237,6 +1627,7 @@ mod tests {
                 change_pct: 0.06,
                 currency: "KRW".into(),
                 delay_minutes: 0,
+                session: None,
             }
         );
         // Falling rates go down by the sign code whether or not the amount carries a minus.
@@ -1396,6 +1787,7 @@ mod tests {
                 change_pct: -1.43,
                 currency: "USD/BBL".into(),
                 delay_minutes: 10,
+                session: None,
             }
         );
         let q = parse_quote(&nq_body()).unwrap();
@@ -1458,7 +1850,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_quotes() {
-        for (market, symbol) in [("ufut", "NQ"), ("energy", "CL")] {
+        for (market, symbol) in [("ufut", "NQ"), ("energy", "CL"), ("krx", "005930"), ("krx", "069500"), ("nas", "NVDA"), ("nys", "KO")] {
             let quote = fetch_quote(&Ticker::parse(market, symbol).unwrap()).unwrap();
             println!("{market}:{symbol} {}", serde_json::to_string(&quote).unwrap());
             assert!(quote.price > 0.0);

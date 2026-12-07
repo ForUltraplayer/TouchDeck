@@ -65,6 +65,9 @@ const ko = {
   "tile.stockFormat": "시세 형식 변경",
   "tile.unitWon": "원",
   "tile.delayed": "{n}분 지연",
+  "tile.sessionOvernight": "주간",
+  "tile.sessionPre": "프리",
+  "tile.sessionAfter": "애프터",
 
   "dock.presets": "기본 프리셋",
   "dock.vault": "보관함 ({count})",
@@ -384,6 +387,9 @@ const en: Record<TKey, string> = {
   "tile.stockFormat": "Quote format changed",
   "tile.unitWon": "KRW",
   "tile.delayed": "{n} min delayed",
+  "tile.sessionOvernight": "Overnight",
+  "tile.sessionPre": "Pre",
+  "tile.sessionAfter": "After",
 
   "dock.presets": "Presets",
   "dock.vault": "Vault ({count})",
@@ -701,6 +707,9 @@ const ja: Record<TKey, string> = {
   "tile.stockFormat": "相場形式の変更",
   "tile.unitWon": "ウォン",
   "tile.delayed": "{n}分遅延",
+  "tile.sessionOvernight": "デイ",
+  "tile.sessionPre": "プレ",
+  "tile.sessionAfter": "アフター",
 
   "dock.presets": "プリセット",
   "dock.vault": "保管庫 ({count})",

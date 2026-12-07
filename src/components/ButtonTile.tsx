@@ -32,6 +32,7 @@ import type {
   DiscordState,
   NowPlayingInfo,
   StockErrorKind,
+  StockQuote,
   StockTileState,
   SystemStats,
   ThemeConfig,
@@ -72,6 +73,12 @@ const STOCK_ERROR_KEYS: Record<StockErrorKind, TKey> = {
 };
 
 // Korean market convention: up is red, down is blue
+const SESSION_KEYS: Record<NonNullable<StockQuote["session"]>, TKey> = {
+  overnight: "tile.sessionOvernight",
+  pre: "tile.sessionPre",
+  after: "tile.sessionAfter",
+};
+
 const STOCK_UP = "#F87171";
 const STOCK_DOWN = "#60A5FA";
 
@@ -481,6 +488,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
                     ? "$/bbl"
                     : null;
             const delay = quote && quote.delayMinutes > 0 ? t("tile.delayed", { n: quote.delayMinutes }) : null;
+            const session = quote?.session ? t(SESSION_KEYS[quote.session]) : null;
             const priceText = quote ? fmt(quote.price, quote.decimals) : "--";
             // Long prices (Bitcoin in won: "64,174,000") shrink to stay on one line.
             const priceScale = Math.min(1, 8 / priceText.length);
@@ -509,7 +517,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
                   </div>
                 )}
                 <div className={`widget-sub ${error ? "widget-stock-error" : ""}`}>
-                  {[fetched, delay, status].filter(Boolean).join(" · ")}
+                  {[fetched, session, delay, status].filter(Boolean).join(" · ")}
                 </div>
               </>
             );
