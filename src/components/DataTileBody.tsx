@@ -8,9 +8,8 @@
 import React from "react";
 import { KeyRound, Lock, TriangleAlert, Unplug } from "lucide-react";
 import { parseHexColor } from "../color";
-import { dataKey, dataTileNotice, formatDataValue, MAX_DATA_ROWS, type DataStatus, type DataValueState } from "../dataTile";
+import { dataKey, dataTileNotice, formatDataValue, MAX_DATA_ROWS, type DataStatus, type DataValueState, type DataWidget } from "../dataTile";
 import { useI18n, type TKey } from "../i18n";
-import type { ButtonAction } from "../types";
 
 export const DATA_STATUS_KEYS: Record<DataStatus | "unconfirmed", TKey> = {
   ok: "data.status.ok",
@@ -24,7 +23,7 @@ export const DATA_STATUS_KEYS: Record<DataStatus | "unconfirmed", TKey> = {
 };
 
 interface Props {
-  action: Extract<ButtonAction, { type: "widget" }>;
+  action: DataWidget;
   values?: Record<string, DataValueState>;
   // Value color of a row without its own color
   textColor: string;

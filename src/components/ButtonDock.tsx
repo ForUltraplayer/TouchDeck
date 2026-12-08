@@ -3,6 +3,7 @@ import {
   Ban,
   Clock,
   Cpu,
+  Folders,
   HeadphoneOff,
   Headphones,
   Keyboard,
@@ -24,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { assetUrl } from "../api";
+import type { VaultRef } from "../deckFolder";
 import { useI18n, type TKey } from "../i18n";
 import type { ButtonItem } from "../types";
 
@@ -320,6 +322,7 @@ function renderMiniIcon(item: Pick<ButtonItem, "action">, absIcon?: string | nul
   }
   if (a.type === "hotkey") return <Keyboard size={16} color="#FBBF24" />;
   if (a.type === "multi") return <Layers size={16} color="#F472B6" />;
+  if (a.type === "deck_folder") return <Folders size={16} className="deck-folder-icon" />;
   if (a.type === "unsupported") return <Ban size={16} color="#64748B" />;
   return <Plus size={16} color="#94A3B8" />;
 }
@@ -328,10 +331,13 @@ interface Props {
   vault: ButtonItem[];
   assetMap: Record<string, string>;
   isVaultDropHover: boolean;
-  onQuickInsert: (item: ButtonItem, removeVaultId?: string) => void;
-  onRemoveFromVault: (id: string) => void;
-  onStartDockDrag: (item: ButtonItem, removeVaultId: string | null, e: React.PointerEvent) => void;
+  // Vault entries are named by place and id: a hand-edited or older file may repeat an id
+  onQuickInsert: (item: ButtonItem, from?: VaultRef) => void;
+  onRemoveFromVault: (from: VaultRef) => void;
+  onStartDockDrag: (item: ButtonItem, from: VaultRef | null, e: React.PointerEvent) => void;
   onClose: () => void;
+  // False for a stored folder too deep for the open grid: its take-out is off, with a line saying why
+  canPlace: (item: ButtonItem) => boolean;
 }
 
 export const ButtonDock: React.FC<Props> = ({
@@ -342,6 +348,7 @@ export const ButtonDock: React.FC<Props> = ({
   onRemoveFromVault,
   onStartDockDrag,
   onClose,
+  canPlace,
 }) => {
   const { t } = useI18n();
   const [tab, setTab] = useState<"presets" | "vault">("presets");
@@ -384,40 +391,49 @@ export const ButtonDock: React.FC<Props> = ({
               <div className="dock-empty">{t("dock.vaultEmpty")}</div>
             ) : (
               <div className="dock-list">
-                {vault.map((v) => (
-                  <div
-                    key={v.id}
-                    className="dock-item"
-                    onPointerDown={(e) => {
-                      if (e.button === 0 && !(e.target as HTMLElement).closest("button")) {
-                        onStartDockDrag(v, v.id, e);
-                      }
-                    }}
-                  >
-                    <div className="dock-item-left">
-                      {renderMiniIcon(v, v.iconPath ? assetMap[v.iconPath] : null)}
-                      <span className="dock-item-label">{v.label}</span>
+                {vault.map((v, index) => {
+                  const fits = canPlace(v);
+                  const from = { index, id: v.id };
+                  return (
+                    <div
+                      key={`${index}:${v.id}`}
+                      className="dock-item"
+                      onPointerDown={(e) => {
+                        if (fits && e.button === 0 && !(e.target as HTMLElement).closest("button")) {
+                          onStartDockDrag(v, from, e);
+                        }
+                      }}
+                    >
+                      <div className="dock-item-left">
+                        {renderMiniIcon(v, v.iconPath ? assetMap[v.iconPath] : null)}
+                        <span className="dock-item-text">
+                          <span className="dock-item-label">{v.label}</span>
+                          {/* Shown, not a tooltip only: a touch screen has no hover. Never a number. */}
+                          {!fits && <span className="dock-item-note">{t("folder.depthLimit")}</span>}
+                        </span>
+                      </div>
+                      <div className="dock-item-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={t(fits ? "dock.takeOut" : "folder.depthLimit")}
+                          disabled={!fits}
+                          onClick={() => onQuickInsert(v, from)}
+                        >
+                          <Plus size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={t("dock.deleteForever")}
+                          onClick={() => onRemoveFromVault(from)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
-                    <div className="dock-item-actions">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title={t("dock.takeOut")}
-                        onClick={() => onQuickInsert(v, v.id)}
-                      >
-                        <Plus size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title={t("dock.deleteForever")}
-                        onClick={() => onRemoveFromVault(v.id)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>

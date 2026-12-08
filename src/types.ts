@@ -98,6 +98,13 @@ export type ButtonAction =
       intervalMs?: number;
       confirmed?: boolean;
     }
+  // A tile folder: a grid of its own tiles opened in place on the deck (deckFolder.ts), not to be
+  // confused with "folder", which opens a folder in Explorer. Fields from newer versions are kept
+  // at run time: every change copies the action with a spread.
+  | {
+      type: "deck_folder";
+      slots: Record<string, ButtonItem>;
+    }
   // A type or widget kind from a newer version, kept as read and never run (actionCompat.ts)
   | {
       type: "unsupported";

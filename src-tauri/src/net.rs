@@ -47,10 +47,14 @@ pub struct Get<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetError {
-    /// The server could not be reached: refused, unresolved, connect timeout, connection dropped.
+    /// The server could not be reached: refused, unresolved, connect timeout, or the request
+    /// could not be sent.
     Connect(String),
     /// Connected, but the response did not complete before the deadline.
     Timeout,
+    /// The request went out, then the answer broke off: the server closed or reset the
+    /// connection, or sent something that is not HTTP. Something listens there.
+    Dropped(String),
     /// Any status other than 200 (redirects too when they are not followed).
     Status(u32),
     TooLarge,
@@ -95,6 +99,7 @@ struct Owned {
     use_proxy: bool,
     follow_redirects: bool,
     windows_logon: bool,
+    connect_ms: i32,
     timeout_ms: i32,
     max_bytes: usize,
     headers: String,
@@ -107,6 +112,7 @@ struct Owned {
 /// its thread, bounded by WinHTTP's own timeouts; its result is dropped.
 pub fn get(req: &Get) -> Result<Vec<u8>, NetError> {
     let start = Instant::now();
+    let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128) as i32;
     let owned = Owned {
         host: req.host.into(),
         port: req.port,
@@ -115,7 +121,8 @@ pub fn get(req: &Get) -> Result<Vec<u8>, NetError> {
         use_proxy: req.use_proxy,
         follow_redirects: req.follow_redirects,
         windows_logon: req.windows_logon,
-        timeout_ms: req.total_timeout.as_millis().clamp(1, i32::MAX as u128) as i32,
+        connect_ms: ms(req.connect_timeout),
+        timeout_ms: ms(req.total_timeout),
         max_bytes: req.max_bytes,
         headers: req.headers.into(),
     };
@@ -149,12 +156,18 @@ pub fn get(req: &Get) -> Result<Vec<u8>, NetError> {
 fn get_blocking(req: &Owned, connected: &AtomicBool) -> Result<Vec<u8>, NetError> {
     let ms = req.timeout_ms;
     let connect = |what: &str, e: windows::core::Error| NetError::Connect(format!("{what}: {}", e.message()));
-    // After the request is sent, a timeout means the server took the connection but did not answer.
+    // Once the server has taken the connection, a timeout means it did not answer and anything
+    // else that it broke off. A server that reads the request and closes is reported by
+    // WinHttpSendRequest or WinHttpReceiveResponse depending on timing, so the `connected` flag
+    // decides, not the call. A stopped server never counts as connected: WinHTTP connects anew
+    // rather than reuse a connection the server closed, and that connect fails (data.rs test
+    // a_dropped_answer_is_told_from_a_stopped_server, 2026-12-08). WinHTTP's own error texts are
+    // not in the system message table, hence the code.
     let receive = |what: &str, e: windows::core::Error| {
         if is_timeout(&e) {
             NetError::Timeout
         } else {
-            connect(what, e)
+            NetError::Dropped(format!("{what}: {:#010X} {}", e.code().0, e.message()).trim_end().to_string())
         }
     };
     unsafe {
@@ -168,8 +181,9 @@ fn get_blocking(req: &Owned, connected: &AtomicBool) -> Result<Vec<u8>, NetError
         if session.0.is_null() {
             return Err(NetError::Connect("WinHttpOpen failed".into()));
         }
-        // Only a backstop for a request the caller already gave up on; see `get`.
-        let _ = WinHttpSetTimeouts(session.0, ms, ms, ms, ms);
+        // Only a backstop for a request the caller already gave up on; see `get`. Name resolution
+        // and connect each get the connect limit, sending and receiving the whole one.
+        let _ = WinHttpSetTimeouts(session.0, req.connect_ms, req.connect_ms, ms, ms);
 
         let conn = Handle(WinHttpConnect(session.0, &HSTRING::from(req.host.as_str()), req.port, 0));
         if conn.0.is_null() {
@@ -211,34 +225,41 @@ fn get_blocking(req: &Owned, connected: &AtomicBool) -> Result<Vec<u8>, NetError
         let headers = HSTRING::from(format!("Accept: application/json\r\n{}", req.headers));
         WinHttpSetStatusCallback(request.0, Some(on_status), CONNECTED_NOTIFICATIONS, 0);
         let context = connected as *const AtomicBool as usize;
-        WinHttpSendRequest(request.0, Some(headers.as_wide()), None, 0, 0, context)
-            .map_err(|e| connect("WinHttpSendRequest", e))?;
+        WinHttpSendRequest(request.0, Some(headers.as_wide()), None, 0, 0, context).map_err(|e| {
+            if connected.load(Ordering::Acquire) {
+                receive("WinHttpSendRequest", e)
+            } else {
+                connect("WinHttpSendRequest", e)
+            }
+        })?;
         connected.store(true, Ordering::Release);
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| receive("WinHttpReceiveResponse", e))?;
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
+        // Without a status there is no answer to judge; HTTP 0 would read as a server's verdict.
+        WinHttpQueryHeaders(
             request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             None,
             Some(&mut status as *mut _ as *mut _),
             &mut status_len,
             std::ptr::null_mut(),
-        );
+        )
+        .map_err(|e| receive("WinHttpQueryHeaders", e))?;
         if status != 200 {
             return Err(NetError::Status(status));
         }
 
         let mut out = Vec::new();
+        let mut buf = vec![0u8; 65536];
         loop {
             let mut avail: u32 = 0;
             WinHttpQueryDataAvailable(request.0, &mut avail).map_err(|e| receive("WinHttpQueryDataAvailable", e))?;
             if avail == 0 {
                 break;
             }
-            let chunk = avail.min(65536) as usize;
-            let mut buf = vec![0u8; chunk];
+            let chunk = (avail as usize).min(buf.len());
             let mut read = 0u32;
             WinHttpReadData(request.0, buf.as_mut_ptr() as *mut _, chunk as u32, &mut read)
                 .map_err(|e| receive("WinHttpReadData", e))?;

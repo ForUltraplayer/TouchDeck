@@ -1,7 +1,7 @@
 // @file sensorPicker.test.ts
 // @brief Sensor picker rules from the built-in lhm.json (self-written sensor lists, ids as
 //        LibreHardwareMonitor 0.9.6 gives them): device classes, idle devices hidden by default,
-//        and the list filters.
+//        the list filters, and the picked count on each device tab.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,6 +12,7 @@ import {
   groupItems,
   isIdleDisplay,
   OTHER_DEVICE,
+  pickedPerDevice,
   type DataSourceDef,
   type SourceItem,
 } from "../src/dataTile.ts";
@@ -93,4 +94,13 @@ test("device, type and text filters combine", () => {
   assert.deepEqual(names(filterGroups(groups, { ...base, device: "cpu", type: "Throughput" }, none)), []);
   // The idle count follows the chosen device
   assert.equal(filterGroups(groups, { ...base, device: "cpu" }, none).idle, 0);
+});
+
+test("device tabs count picks over the whole list, filters and idle hiding aside", () => {
+  const groups = groupItems(all, lhm.devices);
+  const picked = new Set(["/amdcpu/0", "/nic/b"]);
+  // One CPU item, two items of an idle Wi-Fi adapter the default filter would hide
+  assert.deepEqual(pickedPerDevice(groups, (i) => picked.has(i.groupId)), { cpu: 1, network: 2 });
+  // Nothing picked: no tab gets a count
+  assert.deepEqual(pickedPerDevice(groups, none), {});
 });

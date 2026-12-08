@@ -1,5 +1,8 @@
 :root {
   color-scheme: dark;
+  /* Tile folder color (icon, back button, current crumb): one place to change it */
+  --deck-folder-rgb: 45, 212, 191;
+  --deck-folder-text: #ccfbf1;
 }
 
 * {
@@ -807,6 +810,9 @@ body,
 
 .data-device-tab {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 9px 10px 7px;
   border: none;
   border-bottom: 2px solid transparent;
@@ -845,9 +851,9 @@ body,
   color: #94a3b8;
 }
 
-/* Same width as the 14px trash icon button with 5px padding */
-.data-row-head-spacer {
-  width: 24px;
+/* Header over the color button, the up, down and delete buttons */
+.data-row-head-rest {
+  grid-column: span 4;
 }
 
 .data-row-colors {
@@ -915,11 +921,201 @@ body,
   gap: 3px;
 }
 
+/* Handle, label, unit, color button, up, down, delete: fixed widths so the header lines up */
 .data-row-fields {
   display: grid;
-  grid-template-columns: 1.2fr 0.8fr 1fr auto;
+  grid-template-columns: 22px minmax(0, 1.4fr) minmax(0, 0.8fr) 44px 24px 24px 24px;
   gap: 6px;
   align-items: center;
+}
+
+.data-row-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Only the handle takes the touch for dragging; the rest of the row and the body still scroll */
+.data-row-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #64748b;
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.data-row-grip:is(:hover, :focus-visible):not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+}
+
+.data-row-grip:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.data-row-list-dragging,
+.data-row-list-dragging * {
+  cursor: grabbing;
+}
+
+/* The dragged row stays in its slot and follows the pointer; a line marks where it will land */
+.editor-section .data-row-edit.data-row-lifted {
+  z-index: 1;
+  scale: 1.02;
+  background: #1f232a;
+  border-color: rgba(56, 189, 248, 0.5);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.data-row-drop-before::before,
+.data-row-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: #38bdf8;
+  pointer-events: none;
+}
+
+.data-row-drop-before::before {
+  top: -5px;
+}
+
+.data-row-drop-after::after {
+  bottom: -5px;
+}
+
+/* Swatch button of a row color; the choice opens in .color-popover */
+.color-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 44px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: #111318;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.color-trigger:hover {
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #e2e8f0;
+}
+
+.color-trigger[aria-expanded="true"] {
+  border-color: #38bdf8;
+}
+
+.color-trigger-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.5);
+}
+
+/* Top layer: placed by script under (or over) its button, not centered like a plain popover */
+.color-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  background: #22262e;
+  color: #e2e8f0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.color-popover:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.color-popover-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.color-popover-note {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+/* Sensor list on the data tab: the body is the only scroller, the tabs and filters stay on top */
+.data-sensor-browser {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  /* Brought back to the top of the body when a filter changes */
+  scroll-margin-top: 14px;
+}
+
+/* Sticks at the body's top edge, over its 14px top padding */
+.data-sensor-browser .data-browser-head {
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+  background: #1a1d22;
+  border-radius: 8px 8px 0 0;
+}
+
+.data-sensor-browser .data-device-tabs {
+  padding: 0 6px;
+}
+
+.data-sensor-browser .data-picker-filters {
+  padding: 8px 10px;
+}
+
+.data-sensor-browser .data-picker-list {
+  flex: none;
+  overflow: visible;
+  padding: 8px 10px 10px;
+}
+
+/* Action tab: where the other tabs' settings are */
+.editor-guide {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #94a3b8;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.editor-guide svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.editor-guide p {
+  margin: 0;
 }
 
 .widget-track {
@@ -1195,6 +1391,19 @@ input[type="text"].color-hex.color-hex-invalid {
   min-width: 0;
 }
 
+.dock-item-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* Why a stored folder cannot come out here (the depth limit), never as a number */
+.dock-item-note {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: #94a3b8;
+}
+
 .dock-item-label {
   font-size: 12px;
   font-weight: 600;
@@ -1321,6 +1530,105 @@ input[type="text"].color-hex.color-hex-invalid {
   background: rgba(56, 189, 248, 0.25);
   color: #e0f2fe;
   border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+/* Footer inside a tile folder: a wide back button, then the path. Same height as the page
+   footer so the window never resizes on the way in or out. */
+.deck-footer-folder {
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+.folder-back {
+  flex: none;
+  min-width: 96px;
+  height: 30px;
+  padding: 0 12px 0 6px;
+  border: 1px solid rgba(var(--deck-folder-rgb), 0.4);
+  border-radius: 8px;
+  background: rgba(var(--deck-folder-rgb), 0.16);
+  color: var(--deck-folder-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.folder-back:hover {
+  background: rgba(var(--deck-folder-rgb), 0.26);
+}
+
+.folder-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.folder-crumb {
+  flex: none;
+  border: none;
+  border-radius: 999px;
+  padding: 4px 9px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.65);
+  cursor: pointer;
+}
+
+button.folder-crumb:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.folder-crumb-current {
+  background: rgba(var(--deck-folder-rgb), 0.2);
+  color: var(--deck-folder-text);
+  cursor: default;
+}
+
+.folder-crumb-sep {
+  flex: none;
+  color: rgba(255, 255, 255, 0.35);
+  font-size: 12px;
+}
+
+/* A dragged tile over the back button or a crumb: it moves up to that level on release */
+.crumb-drop-hover {
+  outline: 2px solid #38bdf8;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+}
+
+.field-hint {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* Number of tiles inside a folder tile, bottom right (the user badge sits top right) */
+.tile-folder-count {
+  position: absolute;
+  bottom: 5px;
+  right: 7px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: rgba(var(--deck-folder-rgb), 0.22);
+  border: 1px solid rgba(var(--deck-folder-rgb), 0.4);
+  color: var(--deck-folder-text);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
 }
 
 .toast-pill {
@@ -1576,9 +1884,14 @@ input[type="range"] {
   color: #94a3b8;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.1);
   color: #ffffff;
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .divider {
@@ -1733,4 +2046,308 @@ input[type="range"] {
   height: 1px;
   margin: 3px 4px;
   background: rgba(255, 255, 255, 0.08);
+}
+
+.deck-folder-icon {
+  color: rgb(var(--deck-folder-rgb));
+}
+
+/* Button editor: preview strip, tabs and the panels under them. The card keeps its 500px width;
+   only the body under the tabs scrolls. */
+.editor-card {
+  /* One height for every tab, so the card does not jump when the tab changes */
+  height: min(100%, 640px);
+}
+
+.editor-card .modal-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.editor-card .btn-secondary:disabled,
+.editor-card .btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Each shown item as its own box on the rows tab */
+.editor-section .data-row-edit {
+  position: relative;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+/* .editor-section sets display, which would beat the hidden attribute */
+.editor-section[hidden] {
+  display: none;
+}
+
+.editor-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.editor-preview {
+  flex: none;
+  width: 96px;
+  height: 96px;
+  pointer-events: none;
+}
+
+.editor-top-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.editor-top-main input[type="text"] {
+  min-width: 0;
+}
+
+.editor-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.editor-chip {
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.editor-chip-type {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+
+.editor-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: none;
+}
+
+.editor-tab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 9px 9px 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: #94a3b8;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.editor-tab:hover {
+  color: #e2e8f0;
+}
+
+.editor-tab-on {
+  color: #f1f5f9;
+  border-bottom-color: #38bdf8;
+}
+
+.editor-tab-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #38bdf8;
+  color: #0b1220;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.editor-tab-warn {
+  background: #fbbf24;
+}
+
+/* Action type cards: one radio group, info tile kinds in the same grid */
+.action-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.action-card-note {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.action-card-group {
+  grid-column: 1 / -1;
+  margin-top: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.action-card-group:first-child {
+  margin-top: 0;
+}
+
+.action-card {
+  /* Icon over the name, as in the D mockup: the name gets the whole card width (long Japanese
+     names would otherwise break mid-word) */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 5px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.action-card svg {
+  flex: none;
+  color: #94a3b8;
+}
+
+.action-card span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.2;
+}
+
+.action-card:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.action-card-on {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  color: #f1f5f9;
+}
+
+.action-card-on svg {
+  color: #7dd3fc;
+}
+
+.action-card:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Picked card of an existing tile, before the grid is opened */
+.action-current {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.1);
+  color: #f1f5f9;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.action-current svg {
+  flex: none;
+  color: #7dd3fc;
+}
+
+.action-current span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Data source connection in one line; setup, address, firewall and login fold under it */
+.data-conn-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.data-conn-addr {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.data-conn-toggle {
+  margin-left: auto;
+  flex: none;
+}
+
+/* Value chips: digits of a row, refresh interval */
+.digit-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.digit-chip {
+  min-width: 40px;
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.digit-chip:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.digit-chip-on {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  color: #f1f5f9;
 }

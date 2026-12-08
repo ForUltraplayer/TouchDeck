@@ -2,10 +2,13 @@
  * @file ColorPicker.tsx
  * @brief Color choice for a tile: preset swatches, an optional default swatch, and a custom color
  *        set with the system picker or typed as #RRGGBB. A custom color sits after the presets.
+ *        ColorPopover puts the same choice behind a swatch button.
  */
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { COLOR_PRESETS, parseHexColor } from "../color";
 import { useI18n } from "../i18n";
+import { keepEnter } from "../keepEnter";
 
 type Props = {
   // Stored color; null, undefined or a value not in #RRGGBB form selects the default swatch
@@ -82,12 +85,79 @@ export const ColorPicker: React.FC<Props> = ({ value, onChange, defaultSwatch, s
             if (c) onChange(c);
           }}
           onBlur={() => setDraft(current ?? "")}
-          // The picker sits inside the editor <form>; Enter would save the tile and close it
-          onKeyDown={(e) => {
-            if (e.key === "Enter") e.preventDefault();
-          }}
+          onKeyDown={keepEnter}
         />
       </span>
     </div>
+  );
+};
+
+// The same choice in a popover under a button showing the current color. The popover sits in the
+// top layer, so the scrolling editor body cannot clip it; a click outside or Esc closes it.
+export const ColorPopover: React.FC<Props & { title: string; note?: string }> = ({ title, note, ...picker }) => {
+  const id = useId();
+  const pop = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const current = picker.value ? parseHexColor(picker.value) : null;
+  const shown = current ?? picker.defaultSwatch?.color ?? null;
+
+  // Under the button, right edges lined up, 8px inside the window on both sides; above the button
+  // when the space below is too short. Measured once it shows, in the frame before it is first
+  // drawn (it has no size yet while beforetoggle runs), so it never shows in the wrong place.
+  const place = () => {
+    const el = pop.current;
+    const b = trigger.current?.getBoundingClientRect();
+    if (!el || !b) return;
+    const below = b.bottom + 6;
+    el.style.left = `${Math.max(8, Math.min(b.right, window.innerWidth - 8) - el.offsetWidth)}px`;
+    el.style.top = `${below + el.offsetHeight > window.innerHeight - 8 ? Math.max(8, b.top - 6 - el.offsetHeight) : below}px`;
+  };
+
+  // The popover stays where it opened: scrolling the body or resizing the window closes it
+  useEffect(() => {
+    if (!open) return;
+    const close = () => pop.current?.hidePopover();
+    const body = trigger.current?.closest(".modal-body");
+    body?.addEventListener("scroll", close);
+    window.addEventListener("resize", close);
+    return () => {
+      body?.removeEventListener("scroll", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className="color-trigger"
+        popoverTarget={id}
+        aria-expanded={open}
+        title={title}
+        aria-label={title}
+      >
+        <span
+          className={`color-trigger-dot ${shown ? "" : "color-swatch-none"}`}
+          style={shown ? (current ? { backgroundColor: shown } : { boxShadow: `inset 0 0 0 3px ${shown}` }) : undefined}
+        />
+        <ChevronDown size={12} />
+      </button>
+      <div
+        ref={pop}
+        id={id}
+        popover="auto"
+        className="color-popover"
+        onBeforeToggle={(e) => {
+          if (e.newState === "open") requestAnimationFrame(place);
+        }}
+        onToggle={(e) => setOpen(e.newState === "open")}
+      >
+        <div className="color-popover-title">{title}</div>
+        <ColorPicker {...picker} />
+        {note && <div className="color-popover-note">{note}</div>}
+      </div>
+    </>
   );
 };

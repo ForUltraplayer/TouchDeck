@@ -13,12 +13,15 @@ import {
   normalizeDataRows,
   MANUAL_SOURCE,
   rowsLostBySwitch,
+  rowsToRead,
   switchHardwareSource,
   dataKey,
   defaultRowLabel,
   formatDataValue,
   isLoopbackUrl,
   isPointer,
+  moveItem,
+  originOf,
   portOf,
   rowFromItem,
   type DataRow,
@@ -71,6 +74,23 @@ test("@ is refused only before the host, and portOf names only ports the tiles c
     assert.equal(portOf(bad), null, bad);
   }
   assert.equal(portOf("http://localhost:65535"), 65535);
+});
+
+// The editor's address field starts from the origin of a picked row. An imported row that points
+// elsewhere keeps its own address there (as typed), so the review shows it instead of the default.
+test("originOf gives the typed http origin, also of a URL the tiles could not request", () => {
+  assert.equal(originOf("http://127.0.0.1:18085/Sensor?action=Get&id=/a"), "http://127.0.0.1:18085");
+  assert.equal(originOf("HTTP://LocalHost:8085"), "HTTP://LocalHost:8085");
+  assert.equal(originOf("http://[::1]?x=1"), "http://[::1]");
+  assert.equal(originOf("http://192.168.0.5:8085/x"), "http://192.168.0.5:8085");
+  assert.equal(originOf("http://user@127.0.0.1:8085/x"), "http://user@127.0.0.1:8085");
+  assert.equal(originOf("http://127.0.0.1:80a/x"), "http://127.0.0.1:80a");
+  assert.equal(originOf("http://127.0.0.1:8085/a b"), "http://127.0.0.1:8085");
+  for (const none of ["https://127.0.0.1:8085/", "127.0.0.1:8085", ""]) assert.equal(originOf(none), "", none);
+  // A backslash anywhere keeps the URL from being requested, the origin is still its prefix
+  assert.equal(isLoopbackUrl("http://localhost/\\"), false);
+  assert.equal(portOf("http://localhost/\\"), null);
+  assert.equal(originOf("http://localhost/\\"), "http://localhost");
 });
 
 test("rows from a damaged or hand-edited file are cleaned, not trusted", () => {
@@ -222,4 +242,36 @@ test("a tile without rows shows as not set up even before it is allowed", () => 
   assert.equal(notice([], false), "noRows");
   assert.equal(notice([row("http://127.0.0.1/")], undefined), "review");
   assert.equal(notice([row("http://127.0.0.1/")], true), null);
+});
+
+test("a row moves to another place and only the order changes", () => {
+  const rows: DataRow[] = [
+    { label: "A", url: "http://127.0.0.1:1/a", pointer: "/v", color: "#F87171" },
+    { label: "B", url: "http://127.0.0.1:1/b", pointer: "/v", decimals: 1 },
+    { label: "C", url: "http://127.0.0.1:1/c", pointer: "/v", unit: "%" },
+  ];
+  assert.deepEqual(moveItem(rows, 0, 2).map((r) => r.label), ["B", "C", "A"]);
+  assert.deepEqual(moveItem(rows, 2, 0).map((r) => r.label), ["C", "A", "B"]);
+  assert.deepEqual(moveItem(rows, 1, 2).map((r) => r.label), ["A", "C", "B"]);
+  // Same objects, untouched: a moved row keeps every field
+  assert.equal(moveItem(rows, 0, 2)[2], rows[0]);
+  // Down twice from the top lands at the bottom
+  assert.deepEqual(moveItem(moveItem(rows, 0, 1), 1, 2).map((r) => r.label), ["B", "C", "A"]);
+  // Out of range or in place: the same list back
+  [[0, 0], [0, 3], [-1, 1], [3, 0]].forEach(([from, to]) => assert.equal(moveItem(rows, from, to), rows));
+  assert.deepEqual(rows.map((r) => r.label), ["A", "B", "C"]);
+});
+
+// 0.4.0 review (Fable L6, Neon L-3): the editor reads each row's number once, a row that failed is
+// not asked again on every reorder, and a tile under review reads only rows added since it opened
+test("the editor reads a row's number once, and on a tile under review only new rows", () => {
+  const row = (n: string, url = `http://127.0.0.1:8085/${n}`): DataRow => ({ label: n, url, pointer: "/v" });
+  const rows = [row("a"), row("b"), row("a"), row("bad", "http://example.com/x")];
+  assert.deepEqual(rowsToRead(rows, new Set(), null).map((r) => r.label), ["a", "b"], "valid rows, each once");
+  // "b" was asked before (it may have failed): not again, whatever the order
+  const asked = new Set([dataKey(rows[1].url, "/v")]);
+  assert.deepEqual(rowsToRead([...rows].reverse(), asked, null).map((r) => r.label), ["a"]);
+  // Under review: only rows that were not on the tile when the editor opened
+  const held = new Set([dataKey(rows[0].url, "/v")]);
+  assert.deepEqual(rowsToRead([...rows, row("c")], new Set(), held).map((r) => r.label), ["b", "c"]);
 });

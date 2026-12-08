@@ -6,6 +6,7 @@ import {
   Clock,
   Cpu,
   Folder,
+  Folders,
   Globe,
   HeadphoneOff,
   Headphones,
@@ -27,8 +28,9 @@ import {
   VolumeX,
 } from "lucide-react";
 import { assetUrl, hexToRgba } from "../api";
+import { countInside } from "../deckFolder";
 import { DataTileBody } from "./DataTileBody";
-import type { DataValueState } from "../dataTile";
+import { DEFAULT_METRICS, type DataValueState } from "../dataTile";
 import { useI18n, type TKey } from "../i18n";
 import type {
   ButtonItem,
@@ -43,6 +45,7 @@ import type {
 } from "../types";
 
 interface Props {
+  // -1 for the editor's preview: no data-slot-index, so drops and drags never land on it
   slotIndex: number;
   item?: ButtonItem;
   resolvedIconAbsPath?: string;
@@ -63,7 +66,8 @@ interface Props {
   // Data tiles only: backend values keyed by dataKey(url, pointer)
   dataValues?: Record<string, DataValueState>;
   clockText: { time: string; date: string };
-  onExecute: (item: ButtonItem) => void;
+  // slotIndex lets a folder tile open itself
+  onExecute: (item: ButtonItem, slotIndex: number) => void;
   onVolumeStep: (command: "up" | "down", step: number) => void;
   onEdit: (slotIndex: number) => void;
   onContextMenu: (slotIndex: number, e: React.MouseEvent) => void;
@@ -99,6 +103,9 @@ function renderFallbackIcon(
   switch (act.type) {
     case "folder":
       return <Folder size={size} strokeWidth={1.8} color="#F7C948" />;
+    // Not the Explorer folder above: a stack of tiles in a different color
+    case "deck_folder":
+      return <Folders size={size} strokeWidth={1.8} className="deck-folder-icon" />;
     case "url":
       return <Globe size={size} strokeWidth={1.8} color="#60A5FA" />;
     case "volume":
@@ -221,7 +228,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
     return (
       <button
         type="button"
-        data-slot-index={slotIndex}
+        data-slot-index={slotIndex >= 0 ? slotIndex : undefined}
         className={`tile tile-empty ${editMode ? "tile-empty-edit" : ""} ${
           isDropHover ? "tile-drop-hover" : ""
         }`}
@@ -275,7 +282,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
   return (
     <button
       type="button"
-      data-slot-index={slotIndex}
+      data-slot-index={slotIndex >= 0 ? slotIndex : undefined}
       className={`tile tile-filled tile-style-${hasCustomBg ? "solid" : buttonStyle} ${
         editMode ? "tile-edit-wiggle" : ""
       } ${isDropHover ? "tile-drop-hover" : ""} ${isDraggingSource ? "tile-dragging-src" : ""}`}
@@ -321,7 +328,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
           return;
         }
         if (!editMode) {
-          onExecute(item);
+          onExecute(item, slotIndex);
         }
       }}
       onContextMenu={(e) => {
@@ -401,7 +408,7 @@ export const ButtonTile: React.FC<Props> = React.memo(({
             const metrics =
               item.action.metrics && item.action.metrics.length > 0
                 ? item.action.metrics
-                : ["cpu_pct", "ram_pct"];
+                : DEFAULT_METRICS;
             const tempColor = (t: number | null | undefined) =>
               t === null || t === undefined
                 ? "#94A3B8"
@@ -578,6 +585,15 @@ export const ButtonTile: React.FC<Props> = React.memo(({
               {item.label}
             </span>
           )}
+
+          {item.action.type === "deck_folder" && (() => {
+            const inside = countInside(item);
+            return (
+              <span className="tile-folder-count" title={t("tile.folderCount", { n: inside })}>
+                {inside}
+              </span>
+            );
+          })()}
 
           {item.action.type === "media" && item.action.command === "play_pause" && nowPlaying && (
             <span className="media-mini-title">{nowPlaying.title}</span>

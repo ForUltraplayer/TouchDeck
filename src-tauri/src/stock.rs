@@ -713,6 +713,8 @@ fn http_get_json(host: &str, path: &str) -> Result<Value, Failure> {
     .map_err(|e| match e {
         NetError::Connect(m) => Failure::Network(m),
         NetError::Timeout => Failure::Network("timeout".into()),
+        // As before the split: a broken-off answer from a quote server backs the host off too.
+        NetError::Dropped(m) => Failure::Network(m),
         NetError::Status(code) => Failure::Api(format!("HTTP {code}")),
         NetError::TooLarge => Failure::Format("response too large".into()),
     })?;

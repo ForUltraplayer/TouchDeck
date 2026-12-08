@@ -234,7 +234,8 @@ fn execute_single_action(
                 message: None,
             })
         }
-        ButtonAction::Page { .. } | ButtonAction::Widget { .. } => Ok(ExecuteResult {
+        // Page and folder navigation happens in the frontend
+        ButtonAction::Page { .. } | ButtonAction::DeckFolder { .. } | ButtonAction::Widget { .. } => Ok(ExecuteResult {
             volume: None,
             message: None,
         }),

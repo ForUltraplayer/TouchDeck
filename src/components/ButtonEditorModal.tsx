@@ -1,15 +1,31 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AppWindow,
   Archive,
+  ArrowRightCircle,
+  Clock,
   Copy,
+  Cpu,
+  Folder,
   FolderOpen,
+  Folders,
   Globe,
+  Headphones,
   Image as ImageIcon,
+  Info,
+  Keyboard,
+  Layers,
+  MessageCircle,
+  Music,
+  Play,
   Plus,
   RotateCcw,
   Trash2,
+  TrendingUp,
+  Volume2,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import { api } from "../api";
 import StockSymbolSearch, { FIXED_STOCK_SYMBOLS, isFixedMarket, MARKET_LABEL_KEYS } from "./StockSymbolSearch";
@@ -17,12 +33,26 @@ import { ColorPicker } from "./ColorPicker";
 import { DataTileEditor } from "./DataTileEditor";
 import {
   BASIC_SOURCE,
+  DEFAULT_DATA_INTERVAL,
+  DEFAULT_METRICS,
   dataSourceOf,
   MANUAL_SOURCE,
   rowsLostBySwitch,
   switchHardwareSource,
   type DataSourceDef,
 } from "../dataTile";
+import { countInside, MAX_FOLDER_DEPTH, type NamedLocation } from "../deckFolder";
+import {
+  CARD_GROUPS,
+  cardOf,
+  clampTab,
+  initialTab,
+  isWidgetCard,
+  visibleTabs,
+  type ActionCard,
+  type EditorTab,
+  type WidgetKindChoice,
+} from "../editorTabs";
 import { LANGUAGES, translate, useI18n, type TKey } from "../i18n";
 import type {
   AudioDeviceInfo,
@@ -33,19 +63,58 @@ import type {
   StockMarket,
 } from "../types";
 
-// Widget kinds the editor offers (a data tile shows as sys_stats, the hardware kind)
-type WidgetKindChoice = "clock" | "sys_stats" | "now_playing" | "stock";
+const TAB_KEYS: Record<EditorTab, TKey> = {
+  action: "editor.tab.action",
+  data: "editor.tab.data",
+  rows: "editor.tab.rows",
+  look: "editor.tab.look",
+  manage: "editor.tab.manage",
+};
+
+const GROUP_KEYS: Record<(typeof CARD_GROUPS)[number]["group"], TKey> = {
+  run: "card.group.run",
+  control: "card.group.control",
+  deck: "card.group.deck",
+  info: "card.group.info",
+};
+
+// Short card names; the full type name (type.*) stays in the summary chip
+const CARDS: Record<ActionCard, { key: TKey; full: TKey; Icon: LucideIcon }> = {
+  app: { key: "card.app", full: "type.app", Icon: AppWindow },
+  folder: { key: "card.folder", full: "type.folder", Icon: Folder },
+  url: { key: "card.url", full: "type.url", Icon: Globe },
+  volume: { key: "card.volume", full: "type.volume", Icon: Volume2 },
+  media: { key: "card.media", full: "type.media", Icon: Play },
+  audio_device: { key: "card.audioDevice", full: "type.audioDevice", Icon: Headphones },
+  discord: { key: "card.discord", full: "type.discord", Icon: MessageCircle },
+  hotkey: { key: "card.hotkey", full: "type.hotkey", Icon: Keyboard },
+  multi: { key: "card.multi", full: "type.multi", Icon: Layers },
+  page: { key: "card.page", full: "type.page", Icon: ArrowRightCircle },
+  deck_folder: { key: "card.deckFolder", full: "type.deckFolder", Icon: Folders },
+  clock: { key: "card.clock", full: "editor.widgetClock", Icon: Clock },
+  sys_stats: { key: "card.sysStats", full: "editor.widgetSysStats", Icon: Cpu },
+  now_playing: { key: "card.nowPlaying", full: "editor.widgetNowPlaying", Icon: Music },
+  stock: { key: "card.stock", full: "editor.widgetStock", Icon: TrendingUp },
+};
 
 interface Props {
   slotIndex: number;
-  currentPageIndex: number;
   initialItem?: ButtonItem;
   pages: DeckPage[];
+  // Folder level of the grid this tile sits in (0 = the page grid)
+  folderDepth: number;
+  // Page grids and folders this tile may be copied or moved to (deckFolder.transferTargets)
+  transferTargets: NamedLocation[];
   onSave: (slotIndex: number, item: ButtonItem) => void;
+  // Saves the folder tile, then opens it on the deck
+  onOpenFolder: (slotIndex: number, item: ButtonItem) => void;
   onDelete: (slotIndex: number) => void;
-  onMoveToVault: (slotIndex: number) => void;
-  onTransferToPage: (slotIndex: number, targetPageIdx: number, move: boolean) => void;
+  // `edited`: unsaved changes made in the editor, saved with the move or copy
+  onMoveToVault: (slotIndex: number, edited?: ButtonItem) => void;
+  onTransfer: (slotIndex: number, target: NamedLocation, move: boolean, edited?: ButtonItem) => void;
   onClose: () => void;
+  // The tile as the deck would draw it, with the values the deck already has (no requests of its own)
+  renderPreview: (item: ButtonItem, iconAbsPath: string | undefined) => React.ReactNode;
 }
 
 const DEFAULT_NEW_ITEM = (label: string): ButtonItem => ({
@@ -98,16 +167,19 @@ function keyEventToTokens(e: React.KeyboardEvent): string[] | null {
 
 export const ButtonEditorModal: React.FC<Props> = ({
   slotIndex,
-  currentPageIndex,
   initialItem,
   pages,
+  folderDepth,
+  transferTargets,
   onSave,
+  onOpenFolder,
   onDelete,
   onMoveToVault,
-  onTransferToPage,
+  onTransfer,
   onClose,
+  renderPreview,
 }) => {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [item, setItem] = useState<ButtonItem>(() =>
     initialItem ? structuredClone(initialItem) : DEFAULT_NEW_ITEM(t("editor.newButton"))
   );
@@ -115,7 +187,20 @@ export const ButtonEditorModal: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState("");
   const [recordingKey, setRecordingKey] = useState(false);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
-  const [transferPageIdx, setTransferPageIdx] = useState(currentPageIndex);
+  const [transferIdx, setTransferIdx] = useState(0);
+  const [tab, setTab] = useState<EditorTab>(() => (initialItem ? initialTab(initialItem.action) : "action"));
+  // A new tile starts on the card grid; an existing one shows its card and its fields first
+  const [cardsOpen, setCardsOpen] = useState(!initialItem);
+  const tabs = visibleTabs(item.action, initialItem !== undefined);
+  // A tab the tile no longer has (a basic source has no rows tab) shows the action tab instead
+  const shownTab = clampTab(tab, tabs);
+  // A picked icon is not in the deck's asset list until the tile is saved
+  const [iconAbs, setIconAbs] = useState<string | undefined>(undefined);
+  // Card picked while a folder still holds tiles, waiting for the user to accept losing them
+  const [pendingType, setPendingType] = useState<ActionCard | null>(null);
+  const tilesInFolder = countInside(item);
+  // A new folder here would sit at folderDepth + 1
+  const folderAllowed = item.action.type === "deck_folder" || folderDepth < MAX_FOLDER_DEPTH;
   const [hotkeyText, setHotkeyText] = useState(() =>
     initialItem?.action.type === "hotkey" ? initialItem.action.keys.join(" + ") : "Ctrl + Shift + M"
   );
@@ -125,12 +210,27 @@ export const ButtonEditorModal: React.FC<Props> = ({
   // and a source switch that would drop rows, waiting for a confirm
   const [dataMode, setDataMode] = useState<string | null>(null);
   const [pendingSource, setPendingSource] = useState<string | null>(null);
-  // Widget kind waiting for the user to accept that the data tile's rows go
-  const [pendingKind, setPendingKind] = useState<WidgetKindChoice | null>(null);
+  // Card waiting for the user to accept that the data tile's rows go
+  const [pendingKind, setPendingKind] = useState<ActionCard | null>(null);
 
   useEffect(() => {
     api.getDataSources().then(setDataSources).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!item.iconPath) {
+      setIconAbs(undefined);
+      return;
+    }
+    let live = true;
+    api
+      .resolveAsset(item.iconPath)
+      .then((abs) => live && setIconAbs(abs))
+      .catch(() => live && setIconAbs(undefined));
+    return () => {
+      live = false;
+    };
+  }, [item.iconPath]);
 
   // The hardware kind shows sys_stats (the basic source) and data tiles as one type.
   const widget = item.action.type === "widget" ? item.action : null;
@@ -165,20 +265,13 @@ export const ButtonEditorModal: React.FC<Props> = ({
         type: "widget",
         kind: nextKind,
         metrics:
-          nextKind === "sys_stats" ? (curMetrics && curMetrics.length > 0 ? curMetrics : ["cpu_pct", "ram_pct"]) : curMetrics,
+          nextKind === "sys_stats" ? (curMetrics && curMetrics.length > 0 ? curMetrics : DEFAULT_METRICS) : curMetrics,
         ...(nextKind === "stock" ? { market: widget.market ?? "krx", symbol: widget.symbol ?? "005930" } : {}),
       },
     });
   };
 
-  // Same rule as a source switch: a data tile's rows are not dropped without asking
-  const pickWidgetKind = (nextKind: WidgetKindChoice) => {
-    const lost = widget?.kind === "data" ? (widget.rows ?? []).length : 0;
-    if (lost > 0) {
-      setPendingSource(null);
-      setPendingKind(nextKind);
-    } else applyWidgetKind(nextKind);
-  };
+  const rowsHeld = widget?.kind === "data" ? (widget.rows ?? []).length : 0;
 
   useEffect(() => {
     if (item.action.type === "audio_device") {
@@ -186,8 +279,34 @@ export const ButtonEditorModal: React.FC<Props> = ({
     }
   }, [item.action.type]);
 
-  const setActionType = (type: ButtonAction["type"]) => {
+  const applyCard = (card: ActionCard) => {
+    setPendingType(null);
+    setPendingKind(null);
+    if (isWidgetCard(card) && widget) applyWidgetKind(card);
+    else if (isWidgetCard(card)) setActionType("widget", card);
+    else setActionType(card);
+  };
+
+  // The picked card does nothing (its fields stay). Leaving a folder that holds tiles drops them,
+  // and leaving a data tile drops its rows, so both ask first.
+  const pickCard = (card: ActionCard) => {
+    if (card === cardOf(item.action)) return;
+    setPendingSource(null);
+    if (item.action.type === "deck_folder" && tilesInFolder > 0) setPendingType(card);
+    else if (rowsHeld > 0) setPendingKind(card);
+    else applyCard(card);
+  };
+
+  const setActionType = (type: ButtonAction["type"], kind: WidgetKindChoice = "clock") => {
+    setPendingType(null);
     switch (type) {
+      case "deck_folder":
+        setItem({
+          ...item,
+          label: isDefaultLabel(item.label) ? t("folder.newName") : item.label,
+          action: { type: "deck_folder", slots: {} },
+        });
+        break;
       case "app":
         setItem({
           ...item,
@@ -249,7 +368,12 @@ export const ButtonEditorModal: React.FC<Props> = ({
       case "widget":
         setItem({
           ...item,
-          action: { type: "widget", kind: "clock", metrics: ["cpu_pct", "ram_pct"] },
+          action: {
+            type: "widget",
+            kind,
+            metrics: DEFAULT_METRICS,
+            ...(kind === "stock" ? { market: "krx" as const, symbol: "005930" } : {}),
+          },
         });
         break;
     }
@@ -352,11 +476,10 @@ export const ButtonEditorModal: React.FC<Props> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    let finalItem = item;
+  // The tile as it is saved: the typed hotkey text becomes keys, blank keys of multi steps go
+  const finalItem = (): ButtonItem => {
     if (item.action.type === "hotkey") {
-      finalItem = {
+      return {
         ...item,
         action: {
           type: "hotkey",
@@ -366,8 +489,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
             .filter(Boolean),
         },
       };
-    } else if (item.action.type === "multi") {
-      finalItem = {
+    }
+    if (item.action.type === "multi") {
+      return {
         ...item,
         action: {
           type: "multi",
@@ -385,15 +509,65 @@ export const ButtonEditorModal: React.FC<Props> = ({
         },
       };
     }
-    onSave(slotIndex, finalItem);
+    return item;
   };
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSave(slotIndex, finalItem());
+  };
+
+  // Changes not saved yet go with a copy, move or vault from the manage tab instead of being lost
+  const saved = finalItem();
+  const unsaved = initialItem && JSON.stringify(saved) !== JSON.stringify(initialItem) ? saved : undefined;
+  // A press that starts on the backdrop and ends there closes the editor. One that only closes an
+  // open popover (a click outside it) does not, nor a drag that ends outside the card.
+  const backdropPress = useRef(false);
+
   const useCustomBg = item.bgColor !== null || item.bgOpacity !== null;
+  const pickedCard = cardOf(item.action);
+  // Same test as the opening tab: an imported data tile whose addresses are not allowed yet
+  const needsReview = widget !== null && initialTab(item.action) === "data";
+  const hwSourceName =
+    hwSource === BASIC_SOURCE
+      ? t("editor.chipBasic")
+      : hwSource === MANUAL_SOURCE
+        ? t("editor.chipManual")
+        : (dataSources.find((s) => s.id === hwSource)?.shortName ?? hwSource);
+  const typeName =
+    pickedCard === null
+      ? t("type.unsupported")
+      : isWidgetCard(pickedCard)
+        ? `${t("card.group.info")} · ${t(CARDS[pickedCard].key)}`
+        : t(CARDS[pickedCard].full);
+  // [key, text]: the type first, then what else sums the tile up
+  const summaryChips: [string, string][] = [
+    ["type", typeName],
+    ...(hwSourceName ? [["source", hwSourceName] as [string, string]] : []),
+    ...(widget?.kind === "data"
+      ? ([
+          ["rows", t("editor.chipRows", { n: rowsHeld })],
+          ["interval", t("data.seconds", { n: ((widget.intervalMs ?? DEFAULT_DATA_INTERVAL) / 1000).toLocaleString(language) })],
+        ] as [string, string][])
+      : []),
+    ...(widget?.kind === "stock" && widget.symbol ? [["symbol", widget.symbol] as [string, string]] : []),
+    ...(item.action.type === "deck_folder" ? [["tiles", t("editor.chipTiles", { n: tilesInFolder })] as [string, string]] : []),
+    ...(item.badge ? [["badge", t("editor.chipBadge", { badge: item.badge })] as [string, string]] : []),
+  ];
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onPointerDown={(e) => {
+        backdropPress.current = e.target === e.currentTarget && !document.querySelector(":popover-open");
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && backdropPress.current) onClose();
+        backdropPress.current = false;
+      }}
+    >
       <form
-        className="modal-card"
+        className="modal-card editor-card"
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleSubmit}
       >
@@ -404,13 +578,17 @@ export const ButtonEditorModal: React.FC<Props> = ({
           </button>
         </div>
 
-        <div className="modal-body">
-          <div className="field-row">
-            <label>{t("editor.label")}</label>
+        <div className="editor-top">
+          {/* Drawn by the deck's own tile, but never pressed: inert, no slot index */}
+          <div className="editor-preview" inert>
+            {renderPreview(item, iconAbs)}
+          </div>
+          <div className="editor-top-main">
             <div className="inline-group">
               <input
                 type="text"
                 value={item.label}
+                aria-label={t("editor.label")}
                 onChange={(e) => setItem({ ...item, label: e.target.value })}
                 placeholder={t("editor.labelPlaceholder")}
               />
@@ -423,486 +601,651 @@ export const ButtonEditorModal: React.FC<Props> = ({
                 {t("editor.showLabel")}
               </label>
             </div>
+            <div className="editor-chips">
+              {summaryChips.map(([key, chip]) => (
+                <span key={key} className={`editor-chip ${key === "type" ? "editor-chip-type" : ""}`}>
+                  {chip}
+                </span>
+              ))}
+            </div>
           </div>
+        </div>
 
-          <div className="field-row">
-            <label>{t("editor.actionType")}</label>
-            {/* A tile from a newer version keeps its action: changing the type would drop it */}
-            <select
-              value={item.action.type}
-              disabled={item.action.type === "unsupported"}
-              onChange={(e) => setActionType(e.target.value as ButtonAction["type"])}
+        <div className="editor-tabs" role="tablist">
+          {tabs.map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={shownTab === id}
+              className={`editor-tab ${shownTab === id ? "editor-tab-on" : ""}`}
+              onClick={() => setTab(id)}
             >
-              {item.action.type === "unsupported" && (
-                <option value="unsupported">{t("type.unsupported")}</option>
-              )}
-              <option value="app">{t("type.app")}</option>
-              <option value="folder">{t("type.folder")}</option>
-              <option value="url">{t("type.url")}</option>
-              <option value="volume">{t("type.volume")}</option>
-              <option value="media">{t("type.media")}</option>
-              <option value="audio_device">{t("type.audioDevice")}</option>
-              <option value="discord">{t("type.discord")}</option>
-              <option value="hotkey">{t("type.hotkey")}</option>
-              <option value="multi">{t("type.multi")}</option>
-              <option value="page">{t("type.page")}</option>
-              <option value="widget">{t("type.widget")}</option>
-            </select>
-          </div>
+              {t(TAB_KEYS[id])}
+              {id === "rows" && rowsHeld > 0 && <span className="editor-tab-badge">{rowsHeld}</span>}
+              {id === "data" && needsReview && <span className="editor-tab-badge editor-tab-warn">!</span>}
+            </button>
+          ))}
+        </div>
 
-          {item.action.type === "unsupported" && (
-            <div className="editor-unsupported">
-              {t("editor.unsupported", { type: String(item.action.raw.type ?? "?") })}
-            </div>
-          )}
-
-          {item.action.type === "app" && (
+        <div className="modal-body">
+          {shownTab === "action" && (
             <>
-              <div className="field-row">
-                <label>{t("editor.exe")}</label>
-                <div className="inline-group">
-                  <input
-                    type="text"
-                    value={item.action.exe}
-                    onChange={(e) =>
-                      setItem({
-                        ...item,
-                        action: { ...item.action, type: "app", exe: e.target.value },
-                      })
-                    }
-                    placeholder={t("editor.exePlaceholder")}
-                  />
-                  <button type="button" className="btn-secondary" onClick={handleBrowseApp} disabled={busy}>
-                    <FolderOpen size={14} /> {t("editor.browse")}
-                  </button>
-                </div>
-              </div>
-              <div className="field-row two-col">
-                <div>
-                  <label>{t("editor.args")}</label>
-                  <input
-                    type="text"
-                    value={item.action.args ?? ""}
-                    onChange={(e) =>
-                      setItem({
-                        ...item,
-                        action: {
-                          ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                          args: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder={t("editor.argsPlaceholder")}
-                  />
-                </div>
-                <div>
-                  <label>{t("editor.procName")}</label>
-                  <input
-                    type="text"
-                    value={item.action.procName ?? ""}
-                    onChange={(e) =>
-                      setItem({
-                        ...item,
-                        action: {
-                          ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                          procName: e.target.value,
-                        },
-                      })
-                    }
-                    placeholder={t("editor.procPlaceholder")}
-                  />
-                </div>
-              </div>
-              <label className="check-pill">
-                <input
-                  type="checkbox"
-                  checked={item.action.toggleMinimize ?? false}
-                  onChange={(e) =>
-                    setItem({
-                      ...item,
-                      action: {
-                        ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                        toggleMinimize: e.target.checked,
-                      },
-                    })
-                  }
-                />
-                {t("editor.toggleMinimize")}
-              </label>
-            </>
-          )}
-
-          {item.action.type === "folder" && (
-            <div className="field-row">
-              <label>{t("editor.folderPath")}</label>
-              <div className="inline-group">
-                <input
-                  type="text"
-                  value={item.action.path}
-                  onChange={(e) =>
-                    setItem({ ...item, action: { type: "folder", path: e.target.value } })
-                  }
-                  placeholder="X:\work"
-                />
-                <button type="button" className="btn-secondary" onClick={handleBrowseFolder} disabled={busy}>
-                  <FolderOpen size={14} /> {t("editor.browse")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {item.action.type === "url" && (
-            <div className="field-row">
-              <label>{t("editor.url")}</label>
-              <div className="inline-group">
-                <input
-                  type="text"
-                  value={item.action.url}
-                  onChange={(e) =>
-                    setItem({ ...item, action: { type: "url", url: e.target.value } })
-                  }
-                  placeholder="https://..."
-                />
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={handleFetchFavicon}
-                  disabled={busy}
-                  title={t("editor.faviconTitle")}
-                >
-                  <Globe size={14} /> {t("editor.favicon")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {item.action.type === "volume" && (
-            <div className="field-row two-col">
-              <div>
-                <label>{t("editor.volTarget")}</label>
-                <select
-                  value={
-                    item.action.target === "mic"
-                      ? "mic_mute"
-                      : item.action.command
-                  }
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    if (v === "mic_mute") {
-                      setItem({
-                        ...item,
-                        action: { type: "volume", command: "mute", step: 0, target: "mic" },
-                      });
-                    } else {
-                      setItem({
-                        ...item,
-                        action: {
-                          type: "volume",
-                          command: v as "up" | "down" | "mute",
-                          step: (item.action as Extract<ButtonAction, { type: "volume" }>).step || 5,
-                          target: "speaker",
-                        },
-                      });
-                    }
-                  }}
-                >
-                  <option value="up">{t("editor.volUp")}</option>
-                  <option value="down">{t("editor.volDown")}</option>
-                  <option value="mute">{t("editor.volMute")}</option>
-                  <option value="mic_mute">{t("editor.micMute")}</option>
-                </select>
-              </div>
-              {item.action.target !== "mic" && item.action.command !== "mute" && (
-                <div>
-                  <label>{t("editor.volStep")}</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={25}
-                    value={item.action.step}
-                    onChange={(e) =>
-                      setItem({
-                        ...item,
-                        action: {
-                          type: "volume",
-                          command: (item.action as Extract<ButtonAction, { type: "volume" }>).command,
-                          step: Math.min(25, Math.max(1, Math.round(Number(e.target.value)) || 5)),
-                          target: "speaker",
-                        },
-                      })
-                    }
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {item.action.type === "media" && (
-            <div className="field-row">
-              <label>{t("editor.mediaCommand")}</label>
-              <select
-                value={item.action.command}
-                onChange={(e) =>
-                  setItem({
-                    ...item,
-                    action: {
-                      type: "media",
-                      command: e.target.value as "play_pause" | "next" | "prev" | "stop",
-                    },
-                  })
-                }
-              >
-                <option value="play_pause">{t("media.playPause")}</option>
-                <option value="next">{t("media.next")}</option>
-                <option value="prev">{t("media.prev")}</option>
-                <option value="stop">{t("media.stop")}</option>
-              </select>
-            </div>
-          )}
-
-          {item.action.type === "audio_device" && (
-            <div className="field-row">
-              <label>{t("editor.audioDevice")}</label>
-              <select
-                value={item.action.deviceId ?? ""}
-                onChange={(e) =>
-                  setItem({
-                    ...item,
-                    action: {
-                      type: "audio_device",
-                      deviceId: e.target.value ? e.target.value : null,
-                    },
-                  })
-                }
-              >
-                <option value="">{t("editor.audioCycle")}</option>
-                {audioDevices.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name} {d.isDefault ? t("editor.audioDefault") : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {item.action.type === "discord" && (
-            <div className="field-row">
-              <label>{t("editor.discordCommand")}</label>
-              <select
-                value={item.action.command}
-                onChange={(e) =>
-                  setItem({
-                    ...item,
-                    action: {
-                      type: "discord",
-                      command: e.target.value as "mute" | "deaf" | "disconnect",
-                    },
-                  })
-                }
-              >
-                <option value="mute">{t("editor.micMute")}</option>
-                <option value="deaf">{t("editor.discordDeaf")}</option>
-                <option value="disconnect">{t("editor.discordDisconnect")}</option>
-              </select>
-            </div>
-          )}
-
-          {item.action.type === "hotkey" && (
-            <div className="field-row">
-              <label>{t("type.hotkey")}</label>
-              <div className="inline-group">
-                <input
-                  type="text"
-                  value={recordingKey ? t("editor.hotkeyPrompt") : hotkeyText}
-                  readOnly={recordingKey}
-                  onChange={(e) => setHotkeyText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (!recordingKey) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const tokens = keyEventToTokens(e);
-                    if (tokens) {
-                      setHotkeyText(tokens.join(" + "));
-                      setRecordingKey(false);
-                    }
-                  }}
-                  placeholder="Ctrl + Shift + M"
-                />
-                <button
-                  type="button"
-                  className={recordingKey ? "btn-primary" : "btn-secondary"}
-                  onClick={() => setRecordingKey((v) => !v)}
-                >
-                  {t(recordingKey ? "editor.hotkeyWaiting" : "editor.hotkeyRecord")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {item.action.type === "multi" && (
-            <div className="field-row">
-              <div className="section-title-row">
-                <label>{t("editor.steps", { count: item.action.steps.length })}</label>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => {
-                    const cur = (item.action as Extract<ButtonAction, { type: "multi" }>).steps;
-                    const next: MultiStep[] = [
-                      ...cur,
-                      { action: { type: "app", exe: "", args: "", workDir: "", procName: "" }, delayMs: 200 },
-                    ];
-                    setItem({ ...item, action: { type: "multi", steps: next } });
-                  }}
-                >
-                  <Plus size={13} /> {t("editor.addStep")}
-                </button>
-              </div>
-              <div className="multi-list">
-                {item.action.steps.map((st, sIdx) => (
-                  <div key={sIdx} className="multi-row">
-                    <select
-                      value={st.action.type}
-                      onChange={(e) => {
-                        const t = e.target.value as ButtonAction["type"];
-                        const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
-                        const newAct: ButtonAction =
-                          t === "folder"
-                            ? { type: "folder", path: "" }
-                            : t === "url"
-                            ? { type: "url", url: "https://" }
-                            : t === "hotkey"
-                            ? { type: "hotkey", keys: ["Ctrl", "C"] }
-                            : t === "media"
-                            ? { type: "media", command: "play_pause" }
-                            : { type: "app", exe: "", args: "", workDir: "", procName: "" };
-                        cur[sIdx] = { ...cur[sIdx], action: newAct };
-                        setItem({ ...item, action: { type: "multi", steps: cur } });
-                      }}
-                    >
-                      <option value="app">{t("editor.stepApp")}</option>
-                      <option value="folder">{t("editor.stepFolder")}</option>
-                      <option value="url">URL</option>
-                      <option value="media">{t("editor.stepMedia")}</option>
-                      <option value="hotkey">{t("editor.stepHotkey")}</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={
-                        st.action.type === "app"
-                          ? st.action.exe
-                          : st.action.type === "folder"
-                          ? st.action.path
-                          : st.action.type === "url"
-                          ? st.action.url
-                          : st.action.type === "hotkey"
-                          ? st.action.keys.join("+")
-                          : st.action.type === "media"
-                          ? st.action.command
-                          : ""
-                      }
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
-                        const a = cur[sIdx].action;
-                        if (a.type === "app") cur[sIdx].action = { ...a, exe: v };
-                        else if (a.type === "folder") cur[sIdx].action = { type: "folder", path: v };
-                        else if (a.type === "url") cur[sIdx].action = { type: "url", url: v };
-                        else if (a.type === "hotkey")
-                          cur[sIdx].action = {
-                            type: "hotkey",
-                            keys: v.split("+").map((k) => k.trim()),
-                          };
-                        else if (a.type === "media")
-                          cur[sIdx].action = { type: "media", command: v as "play_pause" | "next" | "prev" | "stop" };
-                        setItem({ ...item, action: { type: "multi", steps: cur } });
-                      }}
-                      placeholder={t("editor.stepPlaceholder")}
-                    />
-                    <input
-                      type="number"
-                      style={{ width: 68 }}
-                      min={0}
-                      max={10000}
-                      step={100}
-                      value={st.delayMs}
-                      onChange={(e) => {
-                        const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
-                        cur[sIdx] = {
-                          ...cur[sIdx],
-                          delayMs: Math.min(10000, Math.max(0, Math.round(Number(e.target.value)) || 0)),
-                        };
-                        setItem({ ...item, action: { type: "multi", steps: cur } });
-                      }}
-                      title={t("editor.stepDelay")}
-                    />
+              {!cardsOpen && (
+                <div className="field-row">
+                  <label>{t("editor.actionType")}</label>
+                  <div className="inline-group">
+                    <span className="action-current">
+                      {pickedCard && React.createElement(CARDS[pickedCard].Icon, { size: 15, strokeWidth: 1.8 })}
+                      <span>{typeName}</span>
+                    </span>
+                    {/* A tile from a newer version keeps its action: changing it would drop it */}
                     <button
                       type="button"
-                      className="icon-btn"
-                      onClick={() => {
-                        const cur = (item.action as Extract<ButtonAction, { type: "multi" }>).steps.filter(
-                          (_, i) => i !== sIdx
-                        );
-                        setItem({ ...item, action: { type: "multi", steps: cur } });
-                      }}
+                      className="btn-secondary"
+                      disabled={item.action.type === "unsupported"}
+                      onClick={() => setCardsOpen(true)}
                     >
-                      <Trash2 size={13} />
+                      {t("editor.changeType")}
                     </button>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                </div>
+              )}
+              {/* A tile from a newer version keeps its action: every card is off, changing it would drop it */}
+              {cardsOpen && (
+                <div className="action-cards" role="radiogroup" aria-label={t("editor.actionType")}>
+                  {CARD_GROUPS.map(({ group, cards }) => (
+                    <React.Fragment key={group}>
+                      <div className="action-card-group">{t(GROUP_KEYS[group])}</div>
+                      {cards.map((card) => {
+                        const { key, Icon } = CARDS[card];
+                        const on = card === pickedCard;
+                        return (
+                          <button
+                            key={card}
+                            type="button"
+                            role="radio"
+                            aria-checked={on}
+                            className={`action-card ${on ? "action-card-on" : ""}`}
+                            disabled={item.action.type === "unsupported" || (card === "deck_folder" && !folderAllowed)}
+                            // The limit is never shown as a number: the tooltip and the line under the group say why
+                            title={card === "deck_folder" && !folderAllowed ? t("folder.depthLimit") : undefined}
+                            onClick={() => pickCard(card)}
+                          >
+                            <Icon size={15} strokeWidth={1.8} />
+                            <span>{t(key)}</span>
+                          </button>
+                        );
+                      })}
+                      {/* Right under the card that is off, shown rather than a tooltip only (a touch
+                          screen has no hover). Never a number. */}
+                      {!folderAllowed && cards.includes("deck_folder") && (
+                        <div className="action-card-note">{t("folder.depthLimit")}</div>
+                      )}
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+              {pendingType && (
+                <div className="data-switch-confirm">
+                  <span>{t("folder.typeLoses", { n: tilesInFolder })}</span>
+                  <div className="inline-group">
+                    <button type="button" className="btn-secondary" onClick={() => setPendingType(null)}>
+                      {t("common.cancel")}
+                    </button>
+                    <button type="button" className="btn-danger" onClick={() => applyCard(pendingType)}>
+                      {t("data.switchConfirm")}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {pendingKind && (
+                <div className="data-switch-confirm">
+                  <span>{t("data.kindLoses", { n: rowsHeld })}</span>
+                  <div className="inline-group">
+                    <button type="button" className="btn-secondary" onClick={() => setPendingKind(null)}>
+                      {t("common.cancel")}
+                    </button>
+                    <button type="button" className="btn-danger" onClick={() => applyCard(pendingKind)}>
+                      {t("data.switchConfirm")}
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          {item.action.type === "page" && (
-            <div className="field-row">
-              <label>{t("editor.targetPage")}</label>
-              <select
-                value={item.action.pageIndex}
-                onChange={(e) =>
-                  setItem({
-                    ...item,
-                    action: { type: "page", pageIndex: Number(e.target.value) },
-                  })
-                }
-              >
-                {pages.map((p, idx) => (
-                  <option key={p.id} value={idx}>
-                    {idx + 1}. {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+              {item.action.type === "deck_folder" && (
+                <div className="field-row">
+                  <label>{t("folder.contents")}</label>
+                  <div className="inline-group">
+                    <span className="field-hint">
+                      {t("folder.summary", { n: tilesInFolder })}
+                    </span>
+                    <button type="button" className="btn-secondary" onClick={() => onOpenFolder(slotIndex, item)}>
+                      <Folders size={13} /> {t("folder.open")}
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          {item.action.type === "widget" && (
-            <>
-              <div className="field-row">
-                <label>{t("editor.widgetKind")}</label>
-                <select
-                  value={item.action.kind === "data" ? "sys_stats" : item.action.kind}
-                  onChange={(e) => pickWidgetKind(e.target.value as WidgetKindChoice)}
-                >
-                  <option value="clock">{t("editor.widgetClock")}</option>
-                  <option value="sys_stats">{t("editor.widgetSysStats")}</option>
-                  <option value="now_playing">{t("editor.widgetNowPlaying")}</option>
-                  <option value="stock">{t("editor.widgetStock")}</option>
-                </select>
-                {widget && pendingKind && (
-                  <div className="data-switch-confirm">
-                    <span>{t("data.kindLoses", { n: (widget.rows ?? []).length })}</span>
+              {item.action.type === "unsupported" && (
+                <div className="editor-unsupported">
+                  {t("editor.unsupported", { type: String(item.action.raw.type ?? "?") })}
+                </div>
+              )}
+
+              {item.action.type === "app" && (
+                <>
+                  <div className="field-row">
+                    <label>{t("editor.exe")}</label>
                     <div className="inline-group">
-                      <button type="button" className="btn-secondary" onClick={() => setPendingKind(null)}>
-                        {t("common.cancel")}
-                      </button>
-                      <button type="button" className="btn-danger" onClick={() => applyWidgetKind(pendingKind)}>
-                        {t("data.switchConfirm")}
+                      <input
+                        type="text"
+                        value={item.action.exe}
+                        onChange={(e) =>
+                          setItem({
+                            ...item,
+                            action: { ...item.action, type: "app", exe: e.target.value },
+                          })
+                        }
+                        placeholder={t("editor.exePlaceholder")}
+                      />
+                      <button type="button" className="btn-secondary" onClick={handleBrowseApp} disabled={busy}>
+                        <FolderOpen size={14} /> {t("editor.browse")}
                       </button>
                     </div>
                   </div>
-                )}
+                  <div className="field-row two-col">
+                    <div>
+                      <label>{t("editor.args")}</label>
+                      <input
+                        type="text"
+                        value={item.action.args ?? ""}
+                        onChange={(e) =>
+                          setItem({
+                            ...item,
+                            action: {
+                              ...(item.action as Extract<ButtonAction, { type: "app" }>),
+                              args: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder={t("editor.argsPlaceholder")}
+                      />
+                    </div>
+                    <div>
+                      <label>{t("editor.procName")}</label>
+                      <input
+                        type="text"
+                        value={item.action.procName ?? ""}
+                        onChange={(e) =>
+                          setItem({
+                            ...item,
+                            action: {
+                              ...(item.action as Extract<ButtonAction, { type: "app" }>),
+                              procName: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder={t("editor.procPlaceholder")}
+                      />
+                    </div>
+                  </div>
+                  <label className="check-pill">
+                    <input
+                      type="checkbox"
+                      checked={item.action.toggleMinimize ?? false}
+                      onChange={(e) =>
+                        setItem({
+                          ...item,
+                          action: {
+                            ...(item.action as Extract<ButtonAction, { type: "app" }>),
+                            toggleMinimize: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    {t("editor.toggleMinimize")}
+                  </label>
+                </>
+              )}
+
+              {item.action.type === "folder" && (
+                <div className="field-row">
+                  <label>{t("editor.folderPath")}</label>
+                  <div className="inline-group">
+                    <input
+                      type="text"
+                      value={item.action.path}
+                      onChange={(e) =>
+                        setItem({ ...item, action: { type: "folder", path: e.target.value } })
+                      }
+                      placeholder="X:\work"
+                    />
+                    <button type="button" className="btn-secondary" onClick={handleBrowseFolder} disabled={busy}>
+                      <FolderOpen size={14} /> {t("editor.browse")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {item.action.type === "url" && (
+                <div className="field-row">
+                  <label>{t("editor.url")}</label>
+                  <div className="inline-group">
+                    <input
+                      type="text"
+                      value={item.action.url}
+                      onChange={(e) =>
+                        setItem({ ...item, action: { type: "url", url: e.target.value } })
+                      }
+                      placeholder="https://..."
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={handleFetchFavicon}
+                      disabled={busy}
+                      title={t("editor.faviconTitle")}
+                    >
+                      <Globe size={14} /> {t("editor.favicon")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {item.action.type === "volume" && (
+                <div className="field-row two-col">
+                  <div>
+                    <label>{t("editor.volTarget")}</label>
+                    <select
+                      value={
+                        item.action.target === "mic"
+                          ? "mic_mute"
+                          : item.action.command
+                      }
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v === "mic_mute") {
+                          setItem({
+                            ...item,
+                            action: { type: "volume", command: "mute", step: 0, target: "mic" },
+                          });
+                        } else {
+                          setItem({
+                            ...item,
+                            action: {
+                              type: "volume",
+                              command: v as "up" | "down" | "mute",
+                              step: (item.action as Extract<ButtonAction, { type: "volume" }>).step || 5,
+                              target: "speaker",
+                            },
+                          });
+                        }
+                      }}
+                    >
+                      <option value="up">{t("editor.volUp")}</option>
+                      <option value="down">{t("editor.volDown")}</option>
+                      <option value="mute">{t("editor.volMute")}</option>
+                      <option value="mic_mute">{t("editor.micMute")}</option>
+                    </select>
+                  </div>
+                  {item.action.target !== "mic" && item.action.command !== "mute" && (
+                    <div>
+                      <label>{t("editor.volStep")}</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={25}
+                        value={item.action.step}
+                        onChange={(e) =>
+                          setItem({
+                            ...item,
+                            action: {
+                              type: "volume",
+                              command: (item.action as Extract<ButtonAction, { type: "volume" }>).command,
+                              step: Math.min(25, Math.max(1, Math.round(Number(e.target.value)) || 5)),
+                              target: "speaker",
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {item.action.type === "media" && (
+                <div className="field-row">
+                  <label>{t("editor.mediaCommand")}</label>
+                  <select
+                    value={item.action.command}
+                    onChange={(e) =>
+                      setItem({
+                        ...item,
+                        action: {
+                          type: "media",
+                          command: e.target.value as "play_pause" | "next" | "prev" | "stop",
+                        },
+                      })
+                    }
+                  >
+                    <option value="play_pause">{t("media.playPause")}</option>
+                    <option value="next">{t("media.next")}</option>
+                    <option value="prev">{t("media.prev")}</option>
+                    <option value="stop">{t("media.stop")}</option>
+                  </select>
+                </div>
+              )}
+
+              {item.action.type === "audio_device" && (
+                <div className="field-row">
+                  <label>{t("editor.audioDevice")}</label>
+                  <select
+                    value={item.action.deviceId ?? ""}
+                    onChange={(e) =>
+                      setItem({
+                        ...item,
+                        action: {
+                          type: "audio_device",
+                          deviceId: e.target.value ? e.target.value : null,
+                        },
+                      })
+                    }
+                  >
+                    <option value="">{t("editor.audioCycle")}</option>
+                    {audioDevices.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} {d.isDefault ? t("editor.audioDefault") : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {item.action.type === "discord" && (
+                <div className="field-row">
+                  <label>{t("editor.discordCommand")}</label>
+                  <select
+                    value={item.action.command}
+                    onChange={(e) =>
+                      setItem({
+                        ...item,
+                        action: {
+                          type: "discord",
+                          command: e.target.value as "mute" | "deaf" | "disconnect",
+                        },
+                      })
+                    }
+                  >
+                    <option value="mute">{t("editor.micMute")}</option>
+                    <option value="deaf">{t("editor.discordDeaf")}</option>
+                    <option value="disconnect">{t("editor.discordDisconnect")}</option>
+                  </select>
+                </div>
+              )}
+
+              {item.action.type === "hotkey" && (
+                <div className="field-row">
+                  <label>{t("type.hotkey")}</label>
+                  <div className="inline-group">
+                    <input
+                      type="text"
+                      value={recordingKey ? t("editor.hotkeyPrompt") : hotkeyText}
+                      readOnly={recordingKey}
+                      onChange={(e) => setHotkeyText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (!recordingKey) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const tokens = keyEventToTokens(e);
+                        if (tokens) {
+                          setHotkeyText(tokens.join(" + "));
+                          setRecordingKey(false);
+                        }
+                      }}
+                      placeholder="Ctrl + Shift + M"
+                    />
+                    <button
+                      type="button"
+                      className={recordingKey ? "btn-primary" : "btn-secondary"}
+                      onClick={() => setRecordingKey((v) => !v)}
+                    >
+                      {t(recordingKey ? "editor.hotkeyWaiting" : "editor.hotkeyRecord")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {item.action.type === "multi" && (
+                <div className="field-row">
+                  <div className="section-title-row">
+                    <label>{t("editor.steps", { count: item.action.steps.length })}</label>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => {
+                        const cur = (item.action as Extract<ButtonAction, { type: "multi" }>).steps;
+                        const next: MultiStep[] = [
+                          ...cur,
+                          { action: { type: "app", exe: "", args: "", workDir: "", procName: "" }, delayMs: 200 },
+                        ];
+                        setItem({ ...item, action: { type: "multi", steps: next } });
+                      }}
+                    >
+                      <Plus size={13} /> {t("editor.addStep")}
+                    </button>
+                  </div>
+                  <div className="multi-list">
+                    {item.action.steps.map((st, sIdx) => (
+                      <div key={sIdx} className="multi-row">
+                        <select
+                          value={st.action.type}
+                          onChange={(e) => {
+                            const stepType = e.target.value as ButtonAction["type"];
+                            const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
+                            const newAct: ButtonAction =
+                              stepType === "folder"
+                                ? { type: "folder", path: "" }
+                                : stepType === "url"
+                                ? { type: "url", url: "https://" }
+                                : stepType === "hotkey"
+                                ? { type: "hotkey", keys: ["Ctrl", "C"] }
+                                : stepType === "media"
+                                ? { type: "media", command: "play_pause" }
+                                : { type: "app", exe: "", args: "", workDir: "", procName: "" };
+                            cur[sIdx] = { ...cur[sIdx], action: newAct };
+                            setItem({ ...item, action: { type: "multi", steps: cur } });
+                          }}
+                        >
+                          <option value="app">{t("editor.stepApp")}</option>
+                          <option value="folder">{t("editor.stepFolder")}</option>
+                          <option value="url">URL</option>
+                          <option value="media">{t("editor.stepMedia")}</option>
+                          <option value="hotkey">{t("editor.stepHotkey")}</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={
+                            st.action.type === "app"
+                              ? st.action.exe
+                              : st.action.type === "folder"
+                              ? st.action.path
+                              : st.action.type === "url"
+                              ? st.action.url
+                              : st.action.type === "hotkey"
+                              ? st.action.keys.join("+")
+                              : st.action.type === "media"
+                              ? st.action.command
+                              : ""
+                          }
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
+                            const a = cur[sIdx].action;
+                            if (a.type === "app") cur[sIdx].action = { ...a, exe: v };
+                            else if (a.type === "folder") cur[sIdx].action = { type: "folder", path: v };
+                            else if (a.type === "url") cur[sIdx].action = { type: "url", url: v };
+                            else if (a.type === "hotkey")
+                              cur[sIdx].action = {
+                                type: "hotkey",
+                                keys: v.split("+").map((k) => k.trim()),
+                              };
+                            else if (a.type === "media")
+                              cur[sIdx].action = { type: "media", command: v as "play_pause" | "next" | "prev" | "stop" };
+                            setItem({ ...item, action: { type: "multi", steps: cur } });
+                          }}
+                          placeholder={t("editor.stepPlaceholder")}
+                        />
+                        <input
+                          type="number"
+                          style={{ width: 68 }}
+                          min={0}
+                          max={10000}
+                          step={100}
+                          value={st.delayMs}
+                          onChange={(e) => {
+                            const cur = [...(item.action as Extract<ButtonAction, { type: "multi" }>).steps];
+                            cur[sIdx] = {
+                              ...cur[sIdx],
+                              delayMs: Math.min(10000, Math.max(0, Math.round(Number(e.target.value)) || 0)),
+                            };
+                            setItem({ ...item, action: { type: "multi", steps: cur } });
+                          }}
+                          title={t("editor.stepDelay")}
+                        />
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => {
+                            const cur = (item.action as Extract<ButtonAction, { type: "multi" }>).steps.filter(
+                              (_, i) => i !== sIdx
+                            );
+                            setItem({ ...item, action: { type: "multi", steps: cur } });
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {item.action.type === "page" && (
+                <div className="field-row">
+                  <label>{t("editor.targetPage")}</label>
+                  <select
+                    value={item.action.pageIndex}
+                    onChange={(e) =>
+                      setItem({
+                        ...item,
+                        action: { type: "page", pageIndex: Number(e.target.value) },
+                      })
+                    }
+                  >
+                    {pages.map((p, idx) => (
+                      <option key={p.id} value={idx}>
+                        {idx + 1}. {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {item.action.type === "widget" && (
+                <>
+                  {item.action.kind === "stock" && (() => {
+                    const act = item.action;
+                    const market = act.market ?? "krx";
+                    const fixedChoices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === market);
+                    return (
+                      <>
+                        <StockSymbolSearch
+                          onPick={(nextMarket, symbol) =>
+                            setItem({ ...item, action: { ...act, market: nextMarket, symbol } })
+                          }
+                        />
+                        <div className="field-row two-col">
+                          <div>
+                            <label>{t("editor.stockMarket")}</label>
+                            <select
+                              value={market}
+                              onChange={(e) => {
+                                const nextMarket = e.target.value as StockMarket;
+                                // Index, futures and exchange-rate markets only take their listed
+                                // symbols; a stock code does not carry over between the two kinds.
+                                const choices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === nextMarket);
+                                const symbol =
+                                  choices.length > 0
+                                    ? choices.some((f) => f.symbol === act.symbol)
+                                      ? act.symbol
+                                      : choices[0].symbol
+                                    : isFixedMarket(market)
+                                      ? ""
+                                      : act.symbol;
+                                setItem({ ...item, action: { ...act, market: nextMarket, symbol } });
+                              }}
+                            >
+                              {(Object.keys(MARKET_LABEL_KEYS) as StockMarket[]).map((m) => (
+                                <option key={m} value={m}>
+                                  {t(MARKET_LABEL_KEYS[m])}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label>{t("editor.stockSymbol")}</label>
+                            {fixedChoices.length > 0 ? (
+                              <select
+                                value={act.symbol ?? ""}
+                                onChange={(e) =>
+                                  setItem({ ...item, action: { ...act, symbol: e.target.value } })
+                                }
+                              >
+                                {fixedChoices.map((f) => (
+                                  <option key={f.symbol} value={f.symbol}>
+                                    {t(f.labelKey)}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                value={act.symbol ?? ""}
+                                placeholder={market === "krx" ? "005930" : "AAPL"}
+                                onChange={(e) =>
+                                  setItem({
+                                    ...item,
+                                    action: { ...act, symbol: e.target.value.toUpperCase() },
+                                  })
+                                }
+                              />
+                            )}
+                          </div>
+                        </div>
+                        <div className="hint-text">{t("editor.stockHint")}</div>
+                      </>
+                    );
+                  })()}
+                </>
+              )}
+              {/* Where the rest lives: one line per other tab this tile has */}
+              <div className="editor-guide">
+                <Info size={14} />
+                <div>
+                  {(["data", "rows", "look", "manage"] as const)
+                    .filter((id) => tabs.includes(id))
+                    .map((id) => (
+                      <p key={id}>{t(`editor.guide.${id}`)}</p>
+                    ))}
+                </div>
               </div>
-              {widget && hwSource !== null && (
+            </>
+          )}
+
+          {shownTab === "data" && widget && item.action.type === "widget" && (
+            <>
+              {hwSource !== null && (
                 <div className="field-row">
                   <label>{t("data.sources")}</label>
                   <div className="data-cards">
@@ -937,93 +1280,11 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   )}
                 </div>
               )}
-              {item.action.kind === "data" && (
-                <DataTileEditor
-                  action={item.action}
-                  onChange={(action) => setItem({ ...item, action })}
-                  sources={dataSources}
-                  mode={hwSource ?? ""}
-                  textColor={item.textColor || "#FFFFFF"}
-                />
-              )}
-              {item.action.kind === "stock" && (() => {
-                const act = item.action;
-                const market = act.market ?? "krx";
-                const fixedChoices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === market);
-                return (
-                  <>
-                    <StockSymbolSearch
-                      onPick={(nextMarket, symbol) =>
-                        setItem({ ...item, action: { ...act, market: nextMarket, symbol } })
-                      }
-                    />
-                    <div className="field-row two-col">
-                      <div>
-                        <label>{t("editor.stockMarket")}</label>
-                        <select
-                          value={market}
-                          onChange={(e) => {
-                            const nextMarket = e.target.value as StockMarket;
-                            // Index, futures and exchange-rate markets only take their listed
-                            // symbols; a stock code does not carry over between the two kinds.
-                            const choices = FIXED_STOCK_SYMBOLS.filter((f) => f.market === nextMarket);
-                            const symbol =
-                              choices.length > 0
-                                ? choices.some((f) => f.symbol === act.symbol)
-                                  ? act.symbol
-                                  : choices[0].symbol
-                                : isFixedMarket(market)
-                                  ? ""
-                                  : act.symbol;
-                            setItem({ ...item, action: { ...act, market: nextMarket, symbol } });
-                          }}
-                        >
-                          {(Object.keys(MARKET_LABEL_KEYS) as StockMarket[]).map((m) => (
-                            <option key={m} value={m}>
-                              {t(MARKET_LABEL_KEYS[m])}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label>{t("editor.stockSymbol")}</label>
-                        {fixedChoices.length > 0 ? (
-                          <select
-                            value={act.symbol ?? ""}
-                            onChange={(e) =>
-                              setItem({ ...item, action: { ...act, symbol: e.target.value } })
-                            }
-                          >
-                            {fixedChoices.map((f) => (
-                              <option key={f.symbol} value={f.symbol}>
-                                {t(f.labelKey)}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <input
-                            type="text"
-                            value={act.symbol ?? ""}
-                            placeholder={market === "krx" ? "005930" : "AAPL"}
-                            onChange={(e) =>
-                              setItem({
-                                ...item,
-                                action: { ...act, symbol: e.target.value.toUpperCase() },
-                              })
-                            }
-                          />
-                        )}
-                      </div>
-                    </div>
-                    <div className="hint-text">{t("editor.stockHint")}</div>
-                  </>
-                );
-              })()}
               {item.action.kind === "sys_stats" && (() => {
                 const selected =
                   item.action.metrics && item.action.metrics.length > 0
                     ? item.action.metrics
-                    : ["cpu_pct", "ram_pct"];
+                    : DEFAULT_METRICS;
                 // CPU temperature moved to data tiles in 0.3.6: offered only to clear an old selection.
                 const opts = ([
                   ["cpu_pct", "metric.cpuPct"],
@@ -1053,11 +1314,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
                                   : selected.filter((k) => k !== key);
                                 setItem({
                                   ...item,
-                                  action: {
-                                    type: "widget",
-                                    kind: "sys_stats",
-                                    metrics: next.length > 0 ? next : ["cpu_pct"],
-                                  },
+                                  action: { ...widget, metrics: next.length > 0 ? next : ["cpu_pct"] },
                                 });
                               }}
                             />
@@ -1076,153 +1333,196 @@ export const ButtonEditorModal: React.FC<Props> = ({
               })()}
             </>
           )}
-
-          <div className="divider" />
-
-          <div className="field-row">
-            <label>{t("editor.icon")}</label>
-            <div className="inline-group">
-              <button type="button" className="btn-secondary" onClick={handleBrowseIcon} disabled={busy}>
-                <ImageIcon size={14} /> {t("common.pickImage")}
-              </button>
-              {item.iconPath && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setItem({ ...item, iconPath: null })}
-                >
-                  <RotateCcw size={14} /> {t("editor.defaultIcon")}
-                </button>
-              )}
-              <span className="hint-text">
-                {t(item.iconPath ? "editor.iconApplied" : "editor.iconDefault")}
-              </span>
-            </div>
-          </div>
-
-          <div className="field-row two-col">
-            <div>
-              <label>{t("editor.badge")}</label>
-              <input
-                type="text"
-                maxLength={8}
-                value={item.badge ?? ""}
-                onChange={(e) =>
-                  setItem({ ...item, badge: e.target.value ? e.target.value : null })
-                }
-                placeholder={t("editor.badgePlaceholder")}
-              />
-            </div>
-            <div>
-              <label>{t("editor.accent")}</label>
-              <ColorPicker
-                value={item.accentColor}
-                defaultSwatch={{ color: null, title: t("editor.accentClear") }}
-                onChange={(c) => setItem({ ...item, accentColor: c })}
-              />
-            </div>
-          </div>
-
-          <div className="field-row two-col">
-            <div>
-              <label>{t("editor.fontSize")}</label>
-              <input
-                type="number"
-                min={9}
-                max={28}
-                value={item.fontSize}
-                onChange={(e) =>
-                  setItem({
-                    ...item,
-                    // Lower bound waits for blur so two-digit sizes can still be typed
-                    fontSize: Math.min(28, Math.max(1, Math.round(Number(e.target.value)) || 13)),
-                  })
-                }
-                onBlur={() => setItem((prev) => ({ ...prev, fontSize: Math.max(9, prev.fontSize) }))}
-              />
-            </div>
-            <div>
-              <label>{t("editor.textColor")}</label>
-              <ColorPicker
-                value={item.textColor}
-                onChange={(c) => c && setItem({ ...item, textColor: c })}
-              />
-            </div>
-          </div>
-
-          <div className="field-row">
-            <label className="check-pill">
-              <input
-                type="checkbox"
-                checked={useCustomBg}
-                onChange={(e) => {
-                  if (e.target.checked) {
-                    setItem({ ...item, bgColor: "#3B4252", bgOpacity: 90 });
-                  } else {
-                    setItem({ ...item, bgColor: null, bgOpacity: null });
-                  }
-                }}
-              />
-              {t("editor.customBg")}
-            </label>
-          </div>
-
-          {useCustomBg && (
-            <div className="field-row two-col">
-              <div>
-                <label>{t("editor.bgColor")}</label>
-                <input
-                  type="color"
-                  value={item.bgColor || "#333333"}
-                  onChange={(e) => setItem({ ...item, bgColor: e.target.value })}
-                />
-              </div>
-              <div>
-                <label>{t("editor.bgOpacity", { value: item.bgOpacity ?? 90 })}</label>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={item.bgOpacity ?? 90}
-                  onChange={(e) => setItem({ ...item, bgOpacity: Number(e.target.value) })}
-                />
-              </div>
-            </div>
+          {/* Mounted on every tab: its connection check, login and review state outlive a tab switch */}
+          {item.action.type === "widget" && item.action.kind === "data" && (
+            <DataTileEditor
+              action={item.action}
+              onChange={(action) => setItem({ ...item, action })}
+              sources={dataSources}
+              mode={hwSource ?? ""}
+              textColor={item.textColor || "#FFFFFF"}
+              tab={shownTab}
+            />
           )}
 
-          {initialItem && pages.length > 1 && (
+          {shownTab === "look" && (
             <>
-              <div className="divider" />
+
               <div className="field-row">
-                <label>{t("editor.transfer")}</label>
+                <label>{t("editor.icon")}</label>
                 <div className="inline-group">
-                  <select
-                    value={transferPageIdx}
-                    onChange={(e) => setTransferPageIdx(Number(e.target.value))}
-                  >
-                    {pages.map((p, idx) => (
-                      <option key={p.id} value={idx}>
-                        {idx + 1}. {p.name}
-                      </option>
-                    ))}
-                  </select>
+                  <button type="button" className="btn-secondary" onClick={handleBrowseIcon} disabled={busy}>
+                    <ImageIcon size={14} /> {t("common.pickImage")}
+                  </button>
+                  {item.iconPath && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => setItem({ ...item, iconPath: null })}
+                    >
+                      <RotateCcw size={14} /> {t("editor.defaultIcon")}
+                    </button>
+                  )}
+                  <span className="hint-text">
+                    {t(item.iconPath ? "editor.iconApplied" : "editor.iconDefault")}
+                  </span>
+                </div>
+              </div>
+
+              <div className="field-row two-col">
+                <div>
+                  <label>{t("editor.badge")}</label>
+                  <input
+                    type="text"
+                    maxLength={8}
+                    value={item.badge ?? ""}
+                    onChange={(e) =>
+                      setItem({ ...item, badge: e.target.value ? e.target.value : null })
+                    }
+                    placeholder={t("editor.badgePlaceholder")}
+                  />
+                </div>
+                <div>
+                  <label>{t("editor.accent")}</label>
+                  <ColorPicker
+                    value={item.accentColor}
+                    defaultSwatch={{ color: null, title: t("editor.accentClear") }}
+                    onChange={(c) => setItem({ ...item, accentColor: c })}
+                  />
+                </div>
+              </div>
+
+              <div className="field-row two-col">
+                <div>
+                  <label>{t("editor.fontSize")}</label>
+                  <input
+                    type="number"
+                    min={9}
+                    max={28}
+                    value={item.fontSize}
+                    onChange={(e) =>
+                      setItem({
+                        ...item,
+                        // Lower bound waits for blur so two-digit sizes can still be typed
+                        fontSize: Math.min(28, Math.max(1, Math.round(Number(e.target.value)) || 13)),
+                      })
+                    }
+                    onBlur={() => setItem((prev) => ({ ...prev, fontSize: Math.max(9, prev.fontSize) }))}
+                  />
+                </div>
+                <div>
+                  <label>{t("editor.textColor")}</label>
+                  <ColorPicker
+                    value={item.textColor}
+                    onChange={(c) => c && setItem({ ...item, textColor: c })}
+                  />
+                </div>
+              </div>
+
+              <div className="field-row">
+                <label className="check-pill">
+                  <input
+                    type="checkbox"
+                    checked={useCustomBg}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setItem({ ...item, bgColor: "#3B4252", bgOpacity: 90 });
+                      } else {
+                        setItem({ ...item, bgColor: null, bgOpacity: null });
+                      }
+                    }}
+                  />
+                  {t("editor.customBg")}
+                </label>
+              </div>
+
+              {useCustomBg && (
+                <div className="field-row two-col">
+                  <div>
+                    <label>{t("editor.bgColor")}</label>
+                    <input
+                      type="color"
+                      value={item.bgColor || "#333333"}
+                      onChange={(e) => setItem({ ...item, bgColor: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label>{t("editor.bgOpacity", { value: item.bgOpacity ?? 90 })}</label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={item.bgOpacity ?? 90}
+                      onChange={(e) => setItem({ ...item, bgOpacity: Number(e.target.value) })}
+                    />
+                  </div>
+                </div>
+              )}
+
+            </>
+          )}
+
+          {shownTab === "manage" && initialItem && (
+            <>
+              {unsaved && <div className="hint-text">{t("editor.manageSaves")}</div>}
+              {/* Other page grids and folders, each shown with its full path. The tile's own grid, its
+                  own folder tree and places past the depth limit are left out. */}
+              {transferTargets.length > 0 && (
+                <div className="field-row">
+                  <label>{t("editor.transfer")}</label>
+                  <div className="inline-group">
+                    <select
+                      value={Math.min(transferIdx, transferTargets.length - 1)}
+                      onChange={(e) => setTransferIdx(Number(e.target.value))}
+                    >
+                      {transferTargets.map((loc, idx) => (
+                        <option key={`${loc.pageIndex}:${loc.path.join("/")}`} value={idx}>
+                          {`${loc.pageIndex + 1}. ${loc.names.join(" › ")}`}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], false, unsaved)
+                      }
+                    >
+                      <Copy size={13} /> {t("common.duplicate")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], true, unsaved)
+                      }
+                    >
+                      {t("common.move")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="field-row">
+                <label>{t("editor.removeTitle")}</label>
+                <div className="inline-group">
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={transferPageIdx === currentPageIndex}
-                    onClick={() => onTransferToPage(slotIndex, transferPageIdx, false)}
+                    onClick={() => onMoveToVault(slotIndex, unsaved)}
+                    title={t("editor.vaultTitle")}
                   >
-                    <Copy size={13} /> {t("common.duplicate")}
+                    <Archive size={14} /> {t("editor.vault")}
                   </button>
                   <button
                     type="button"
-                    className="btn-secondary"
-                    disabled={transferPageIdx === currentPageIndex}
-                    onClick={() => onTransferToPage(slotIndex, transferPageIdx, true)}
+                    className="btn-danger"
+                    onClick={() => onDelete(slotIndex)}
                   >
-                    {t("common.move")}
+                    <Trash2 size={14} /> {t("common.delete")}
                   </button>
                 </div>
+                <span className="field-hint">{t("editor.vaultHint")}</span>
               </div>
             </>
           )}
@@ -1231,27 +1531,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
         </div>
 
         <div className="modal-footer">
-          {initialItem ? (
-            <div className="inline-group">
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => onDelete(slotIndex)}
-              >
-                <Trash2 size={14} /> {t("common.delete")}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => onMoveToVault(slotIndex)}
-                title={t("editor.vaultTitle")}
-              >
-                <Archive size={14} /> {t("editor.vault")}
-              </button>
-            </div>
-          ) : (
-            <span />
-          )}
+          <span />
           <div className="inline-group">
             <button type="button" className="btn-secondary" onClick={onClose}>
               {t("common.cancel")}

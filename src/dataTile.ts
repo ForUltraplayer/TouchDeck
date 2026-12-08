@@ -99,38 +99,51 @@ export interface DataTarget {
 // (no install), "manual" a data tile with typed URLs.
 export const BASIC_SOURCE = "basic";
 export const MANUAL_SOURCE = "manual";
-const DEFAULT_METRICS = ["cpu_pct", "ram_pct"];
+// Items of a sys_stats tile that has none chosen
+export const DEFAULT_METRICS = ["cpu_pct", "ram_pct"];
 
 export const DATA_INTERVALS = [2500, 5000, 10000, 30000];
 export const DEFAULT_DATA_INTERVAL = 2500;
 export const MAX_DATA_ROWS = 4;
 const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 
-// The editor's early warning only; the backend applies the same rule (data.rs LocalUrl::parse)
-// before every request. "@" is refused only before the host (userinfo), which the host check
-// below does: in the path or query it is allowed, as in the backend.
-export function isLoopbackUrl(text: string): boolean {
-  if (!/^[\x21-\x7e]*$/.test(text) || /[\\#]/.test(text)) return false;
-  const m = /^http:\/\/(\[[^\]]*\]|[^/?:]*)(?::(\d{1,5}))?(?:[/?].*)?$/i.exec(text);
-  if (!m || !LOOPBACK_HOSTS.includes(m[1].toLowerCase())) return false;
-  if (m[2] === undefined) return true;
-  const port = Number(m[2]);
-  return port >= 1 && port <= 65535;
+// The one place the editor takes a tile URL apart; the backend applies the same rule (data.rs
+// LocalUrl::parse) before every request. `origin` is the "http://authority" prefix of any http URL,
+// as typed, so an imported row that points elsewhere still shows its own address. `port` is set
+// only for a URL the tiles could request: printable ASCII without backslash or fragment, one of
+// the three loopback hosts, an optional port 1-65535, then the end, a path or a query. "@" is
+// refused only before the host (userinfo), which the host check does: in the path or query it is
+// allowed, as in the backend.
+function parseDataUrl(text: string): { origin: string; port: number | null } | null {
+  const m = /^http:\/\/([^/?]*)/i.exec(text);
+  if (!m) return null;
+  const hostPort = /^(\[[^\]]*\]|[^:]*)(?::(\d{1,5}))?$/.exec(m[1]);
+  const port = hostPort?.[2] === undefined ? 80 : Number(hostPort[2]);
+  const requestable =
+    /^[\x21-\x7e]*$/.test(text) &&
+    !/[\\#]/.test(text) &&
+    hostPort !== null &&
+    LOOPBACK_HOSTS.includes(hostPort[1].toLowerCase()) &&
+    port >= 1 &&
+    port <= 65535;
+  return { origin: m[0], port: requestable ? port : null };
 }
+
+// The editor's early warning only
+export const isLoopbackUrl = (text: string) => parseDataUrl(text)?.port != null;
+
+// Port a login is stored under; null for anything the tiles could not request (a half-typed
+// port, port 0 or over 65535, another host).
+export const portOf = (url: string) => parseDataUrl(url)?.port ?? null;
+
+// "http://host:port" as typed, also for a URL the tiles could not request; "" for anything else
+export const originOf = (url: string) => parseDataUrl(url)?.origin ?? "";
 
 export const isPointer = (pointer: string) => pointer === "" || pointer.startsWith("/");
 
 export const dataKey = (url: string, pointer: string) => `${url}\n${pointer}`;
 
-// Port a login is stored under; null for anything the tiles could not request (a half-typed
-// port, port 0 or over 65535, another host).
-export function portOf(url: string): number | null {
-  if (!isLoopbackUrl(url)) return null;
-  const m = /^http:\/\/(?:\[[^\]]*\]|[^/?:]*)(?::(\d{1,5}))?/i.exec(url);
-  return Number(m?.[1] ?? 80);
-}
-
-type DataWidget = Extract<ButtonAction, { type: "widget" }>;
+export type DataWidget = Extract<ButtonAction, { type: "widget" }>;
 
 export const isDataWidget = (action: ButtonAction): action is DataWidget =>
   action.type === "widget" && action.kind === "data";
@@ -197,10 +210,8 @@ export function rowFromItem(item: SourceItem, source: string): DataRow {
 
 export const OTHER_DEVICE = "other";
 
-const inGroup = (groupId: string, prefix: string) => groupId === prefix || groupId.startsWith(`${prefix}/`);
-
 export const deviceOf = (groupId: string, devices: DeviceRule[]) =>
-  devices.find((d) => d.groups.some((p) => inGroup(groupId, p)))?.key ?? OTHER_DEVICE;
+  devices.find((d) => d.groups.some((p) => groupId === p || groupId.startsWith(`${p}/`)))?.key ?? OTHER_DEVICE;
 
 // No value, "-", or a number that reads 0 ("0.0 KB/s", "0,0 %"). Text that is not a number counts
 // as a value.
@@ -258,6 +269,22 @@ export function filterGroups(groups: SensorGroup[], f: SensorFilter, isPicked: (
   return { shown, idle: idle.length };
 }
 
+// Picked items under each device tab, counted over the whole list whatever the filters show.
+// A row not in the list (typed by hand, or a sensor the program no longer reports) counts nowhere.
+export const pickedPerDevice = (groups: SensorGroup[], isPicked: (item: SourceItem) => boolean) =>
+  groups.reduce<Record<string, number>>((acc, g) => {
+    const n = g.items.filter(isPicked).length;
+    return n > 0 ? { ...acc, [g.device]: (acc[g.device] ?? 0) + n } : acc;
+  }, {});
+
+// The list with the entry at `from` moved to `to`; an index out of range leaves it as it was
+export function moveItem<T>(list: T[], from: number, to: number): T[] {
+  if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return list;
+  const next = list.filter((_, i) => i !== from);
+  next.splice(to, 0, list[from]);
+  return next;
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -308,3 +335,14 @@ export function switchHardwareSource(action: DataWidget, next: string): DataWidg
   // A tile set up here is the user's own, so it may request right away.
   return { type: "widget", kind: "data", metrics, rows: [], intervalMs: DEFAULT_DATA_INTERVAL, confirmed: true };
 }
+
+// Rows the editor reads a current number for (shown in the digits chips): valid addresses not
+// asked yet, each once, whatever their order. On a tile under review only rows added since the
+// editor opened are read (`held`: the keys it had then); null reads every row.
+export const rowsToRead = (rows: DataRow[], asked: ReadonlySet<string>, held: ReadonlySet<string> | null): DataRow[] => {
+  const keys = rows.map((r) => dataKey(r.url, r.pointer));
+  return rows.filter(
+    (r, i) =>
+      isLoopbackUrl(r.url) && isPointer(r.pointer) && keys.indexOf(keys[i]) === i && !asked.has(keys[i]) && !held?.has(keys[i])
+  );
+};

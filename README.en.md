@@ -32,11 +32,13 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - **Stock quote tiles**: show the current price and the change against the previous close for Korean (KRX) and US (NASDAQ / NYSE / NYSE American) stocks, major indices and futures, won exchange rates, WTI crude oil, Bitcoin and Ethereum, with no brokerage account or key. See [details below](#stock-quote-tiles).
   - **LHM and manual sources of the hardware tile**: show up to 4 values from the local web server of a program running on the same PC (e.g. the CPU temperature from LHM) on one tile. See [details below](#hardware-tile-lhm-and-manual-sources).
   - **Multiple pages**: swipe left and right by touch or mouse, page buttons, copy or move buttons between pages
+  - **Tile folders (sub-pages)**: put a group of tiles inside one tile and tap it to go in. Folders can hold folders several levels deep; the back button and the path in the footer lead back out. See [below](#tile-folders).
 - **Design & layout customization**
   - Columns and rows (`2×1` to `10×8`), slot size (`76px` to `180px`), gap, corner radius, font size scaled to slot size, and rounded icon masking
   - Panel background: **solid color + opacity / gradient / custom background image (blur and dim controls)**
   - Three button styles (**solid / translucent glass / transparent + shadow**), corner badges and a top accent color
   - **Edit mode**: move and swap buttons by mouse or touch drag
+  - **Button editor**: a preview on top and **Action · Data · Shown items · Look · Manage** tabs, showing only the tabs a tile needs. Actions are picked from type cards; copy, move, store and delete sit on the **Manage** tab, and unsaved changes are saved along with a copy, move or store.
 - **Tray management, automatic updates & window stability**
   - **GitHub automatic updates**: checks the latest `ForUltraplayer/TouchDeck` release at startup; when a new version is found, Settings offers one-click download, replacement and restart.
   - Stays off the taskbar (`skipTaskbar`) and is managed from the system tray icon (show/hide/settings/quit).
@@ -76,21 +78,39 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
 
 > **Since 0.3.6 the basic source of the hardware tile no longer has a CPU temperature item.** CPU temperature is shown by the **LHM** source of the hardware tile (the LibreHardwareMonitor web server). On existing tiles the CPU temperature item shows `→LHM`, and the basic source no longer offers it.
 
-- In the info tile editor, keep the type at **Hardware** and pick a source. **Basic (no install)** is the existing hardware monitor (CPU, RAM, GPU usage and more), **LHM** gives every sensor including temperatures and fans, and **Manual (advanced)** reads a URL value. Switching to the basic source while items are set removes them, so the editor asks first. A tile shows up to 4 items; each item has a label, unit, digits shown and text color, and each tile has a refresh interval (2.5, 5, 10 or 30 seconds).
-- **LHM** source: needs LHM (LibreHardwareMonitor) 0.9.6 or later. Turn on its web server following the setup steps in the editor, then press **Check connection** and pick items from the sensor list.
+- Pick the **Hardware** card on the editor's **Action** tab, then pick a source on the **Data** tab. **Basic (no install)** is the existing hardware monitor (CPU, RAM, GPU usage and more), **LHM** gives every sensor including temperatures and fans, and **Manual (advanced)** reads a URL value. Switching to the basic source while items are set removes them, so the editor asks first. A tile shows up to 4 items; on the **Shown items** tab each item gets a label, unit, digits shown and text color (picked from the color button), and each tile a refresh interval (2.5, 5, 10 or 30 seconds). Reorder items by dragging the handle on the left (touch or mouse) or with the up and down buttons.
+- **LHM** source: needs LHM (LibreHardwareMonitor) 0.9.6 or later. Unfold **Connection setup** on the Data tab, turn on the web server following the setup steps, then press **Check connection** and pick items from the sensor list on the Data tab, using search, the type filter and the device tabs. Each device tab shows how many items are picked from it, and **Expand** opens the list at the editor's full height. Once the connection is OK, **Connection setup** folds away and a one-line status remains.
   1. Run LHM and turn on Remote Web Server → Run. The default address is `http://127.0.0.1:8085`.
   2. After changing settings, quit LHM with File → Exit and start it again. If it is killed, the changed settings are not saved.
-  3. To keep other PCs out, press **Block other PCs** under **Firewall** in the editor and approve the Windows admin prompt.
+  3. To keep other PCs out, press **Block other PCs** under **Firewall** in **Connection setup** and approve the Windows admin prompt.
 - **Warning: the LHM 0.9.6 web server cannot be limited to 127.0.0.1 and listens on every network address of this PC.** **Block other PCs** adds an inbound TCP block rule for the port of the current address (e.g. `TouchDeck - Block LHM web server (TCP 8085)`), and adds nothing if a rule with that name is already there. The rule wins over a firewall allow given to LHM on its first run, and **Unblock** deletes only the rule with that name. The firewall block only stops access from other PCs, so TouchDeck reading on the same PC is not affected.
-- LHM 0.9.6 breaks its web server login when it starts again ([LHM issue #1552](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/issues/1552)), so using a login is not recommended. The login form is folded under **Web server login (advanced)** in the editor; when the connection check shows `Login required`, **Open login** unfolds it.
+- LHM 0.9.6 breaks its web server login when it starts again ([LHM issue #1552](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/issues/1552)), so using a login is not recommended. The login form is folded under **Web server login (advanced)** in **Connection setup**; when the connection check shows `Login required`, **Open login** unfolds it.
 - **Manual (advanced)**: enter an `http://` address and a JSON Pointer (e.g. `/value`) to read a number, string or true/false value.
 - Only `http://` addresses on `127.0.0.1`, `localhost` or `[::1]` are allowed. TouchDeck sends GET only, follows no redirects and uses no proxy. A request fails if it does not connect within 0.5 seconds, does not finish within 1 second, or returns more than 1 MiB. `localhost` tries IPv6 (`::1`) first, so enter `127.0.0.1` for a server that listens on IPv4 only.
-- Several tiles with the same address share one request. After a failure TouchDeck retries after 5, 10, 20 and then every 30 seconds, and stops requesting 20 seconds after the tile leaves the screen. The TouchDeck backend extracts the value from the JSON and passes only the value to the screen.
+- Several tiles with the same address share one request. After a failure TouchDeck retries after 5, 10, 20 and then every 30 seconds, and stops requesting 20 seconds after the tile leaves the screen. A missing sensor or an address that does not answer does not slow the other items, and a shorter refresh interval or a saved web server login requests again at once. The TouchDeck backend extracts the value from the JSON and passes only the value to the screen.
 - Instead of a value, a tile can show `No response` (no server or timeout), `Not found` (the server answered but has no value), `Bad format` (not JSON or an HTTP error), a key icon and `Login` (web server login missing or wrong, HTTP 401 or 403; the key alone on a narrow tile) or `Needs review`. Hover over the icon to see the cause.
-- LHM and manual tiles in an imported config start as `Needs review` and send no request until you review the addresses in the editor and allow them. The LHM web server also accepts fan control changes and min/max resets through GET requests, so always check the addresses in a config someone else gave you. Items picked from the sensor list only create read addresses.
+- LHM and manual tiles in an imported config start as `Needs review` and send no request until you review the addresses on the editor's **Data** tab and allow them. The LHM web server also accepts fan control changes and min/max resets through GET requests, so always check the addresses in a config someone else gave you. Items picked from the sensor list only create read addresses.
 - The web server login is stored in a separate file (`data_secrets.dat`), not in the config file, encrypted for the current Windows user (DPAPI), so it has to be entered again on another PC or account.
 
 ---
+
+## Tile folders
+
+A tile folder holds a group of tiles inside one tile. Keep frequent tiles and info tiles on the page and put occasional ones in folders, so one screen goes further.
+
+| Item | Behavior |
+|---|---|
+| Create | In edit mode, tap an empty slot and pick the **Tile folder** card on the **Action** tab. This is not **Open folder in Explorer**, which opens a folder in Windows Explorer |
+| Open | Tap the folder tile. In edit mode, use **Save and open folder** in the folder's editor or **Open tile folder** in the right-click menu |
+| Go back | The **Back** button in the footer, a name in the path (page › folder › …), or a swipe to the right inside the folder. Pages do not turn inside a folder |
+| Move tiles | Pick another page or folder in the copy and move list on the editor's **Manage** tab, or in edit mode drag a tile onto the footer's back button or a name in the path to move it up to that level. Going through the vault works too |
+| What moves along | Copying, moving, sending to the vault or deleting a folder takes every tile inside with it. Deleting a folder that holds tiles asks first |
+| Depth | Folders can hold folders several levels deep. At the deepest allowed level, making a folder and moving a folder there are turned off, with the reason shown under the editor card and the vault item |
+| Slots | Same columns × rows as a page. A folder has no pages of its own; split a full folder into subfolders |
+| Info tiles | Tiles in a closed folder are not polled; opening the folder polls them at once |
+
+- When a config file holds folders nested deeper than allowed, the extra folders move to the vault with every tile inside them.
+- Opening a config with tile folders in 0.3.5 or earlier fails to read it and resets the settings to defaults (the original file stays as `config.json.corrupt-<time>`). 0.3.6 shows folder tiles as unsupported and cannot show the tiles inside, but keeps their contents. Export your settings before going back to an older version.
 
 ## Installation and removal
 
@@ -148,9 +168,11 @@ Create a `data/` directory in the same folder, or press **"Switch to portable mo
 TouchDeck/
 ├── src/                        # React + TypeScript UI
 │   ├── App.tsx                 # Panel, drag and drop, page switching, window size sync
+│   ├── editorTabs.ts           # Editor tabs and the action card list
+│   ├── deckFolder.ts           # Tile folder paths, moves and depth checks
 │   └── components/
 │       ├── ButtonTile.tsx      # Tile rendering and touch/pointer drag
-│       ├── ButtonEditorModal.tsx
+│       ├── ButtonEditorModal.tsx  # Button editor (preview, tabs, action cards)
 │       └── SettingsDrawer.tsx
 └── src-tauri/src/              # Rust Win32 native backend
     ├── config.rs               # Config load/save and portable path handling

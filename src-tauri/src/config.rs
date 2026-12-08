@@ -122,7 +122,15 @@ pub struct MultiStep {
 // one tile from a newer config never resets the whole file. src/actionCompat.ts keeps the same lists.
 const KNOWN_ACTION_TYPES: &[&str] = &[
     "app", "folder", "url", "media", "volume", "audio_device", "hotkey", "page", "multi", "discord", "widget",
+    "deck_folder",
 ];
+
+/// Levels of tile folders below a page (or the vault): a folder on a page is level 1, and a
+/// folder at this level holds no further folders. sanitize_config moves deeper ones to the vault.
+/// Each level nests the JSON three deeper (tile, action, slots), so the limit keeps a config well
+/// inside serde_json's recursion limit (128); without one a deep file would fail to parse and
+/// reset. src/deckFolder.ts holds the same number (checked by tests/deckFolder.test.ts).
+pub const MAX_FOLDER_DEPTH: usize = 20;
 const KNOWN_WIDGET_KINDS: &[&str] = &["clock", "sys_stats", "now_playing", "stock", "data"];
 
 fn is_unknown_action(raw: &serde_json::Value) -> bool {
@@ -193,7 +201,7 @@ pub enum ButtonAction {
         command: String, // "mute" | "deaf" | "disconnect"
     },
     Widget {
-        kind: String, // "clock" | "sys_stats" | "now_playing" | "stock"
+        kind: String, // "clock" | "sys_stats" | "now_playing" | "stock" | "data"
         #[serde(default)]
         metrics: Vec<String>,
         // Stock tiles only; validated by the stock module, so an unknown value never fails the config.
@@ -204,6 +212,16 @@ pub enum ButtonAction {
         // Data tile settings (rows, intervalMs, confirmed) and fields written by newer versions.
         // The frontend owns their shape; the data module validates every URL before a request,
         // so a malformed value here never fails the config and is written back unchanged.
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
+    /// A tile folder: a grid of its own tiles, opened in place on the deck (not to be confused
+    /// with Folder, which opens a folder in Explorer). Tiles inside load like page tiles, so an
+    /// unknown one stays Unsupported on its own and never fails the folder.
+    DeckFolder {
+        #[serde(default)]
+        slots: HashMap<String, ButtonItem>,
+        // Fields written by newer versions, kept and written back unchanged.
         #[serde(flatten)]
         extra: serde_json::Map<String, serde_json::Value>,
     },
@@ -259,6 +277,7 @@ pub fn unconfirm_data_tiles(cfg: &mut DeckConfig) {
                 extra.insert("confirmed".into(), false.into());
             }
             ButtonAction::Multi { steps } => steps.iter_mut().for_each(|s| visit(&mut s.action)),
+            ButtonAction::DeckFolder { slots, .. } => slots.values_mut().for_each(|item| visit(&mut item.action)),
             ButtonAction::Unsupported(raw) => visit_raw(raw),
             _ => {}
         }
@@ -601,6 +620,43 @@ pub fn is_portable_mode() -> bool {
     false
 }
 
+// `slots` belong to a container at `depth` (0 = a page or the vault). A folder that would sit
+// below MAX_FOLDER_DEPTH is taken out whole, with its tiles, and pushed to `lifted`.
+fn lift_deep_folders(slots: &mut HashMap<String, ButtonItem>, depth: usize, lifted: &mut Vec<ButtonItem>) {
+    // Slot keys in grid order, so moved folders land in the vault in a stable order
+    let mut keys: Vec<String> = slots.keys().cloned().collect();
+    keys.sort_by_key(|k| (k.parse::<u64>().unwrap_or(u64::MAX), k.clone()));
+    for key in keys {
+        if !matches!(slots[&key].action, ButtonAction::DeckFolder { .. }) {
+            continue;
+        }
+        if depth >= MAX_FOLDER_DEPTH {
+            lifted.extend(slots.remove(&key));
+        } else if let Some(ButtonAction::DeckFolder { slots: inner, .. }) = slots.get_mut(&key).map(|i| &mut i.action) {
+            lift_deep_folders(inner, depth + 1, lifted);
+        }
+    }
+}
+
+// Folders nested deeper than MAX_FOLDER_DEPTH (a hand-edited file, or a newer version that
+// allows more) are neither a reason to reset the config nor dropped: each one moves to the
+// vault with everything inside, where it counts from level 1 again and is checked in turn.
+fn limit_folder_depth(cfg: &mut DeckConfig) {
+    let mut lifted = Vec::new();
+    for page in &mut cfg.pages {
+        lift_deep_folders(&mut page.slots, 0, &mut lifted);
+    }
+    cfg.vault.append(&mut lifted);
+    let mut i = 0;
+    while i < cfg.vault.len() {
+        if let ButtonAction::DeckFolder { slots, .. } = &mut cfg.vault[i].action {
+            lift_deep_folders(slots, 1, &mut lifted);
+        }
+        cfg.vault.append(&mut lifted);
+        i += 1;
+    }
+}
+
 fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg.grid.columns = cfg.grid.columns.clamp(2, 10);
     cfg.grid.rows = cfg.grid.rows.clamp(1, 8);
@@ -614,6 +670,7 @@ fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg.language = cfg
         .language
         .filter(|code| i18n::Lang::from_code(code).is_some());
+    limit_folder_depth(&mut cfg);
     cfg
 }
 
@@ -1396,12 +1453,13 @@ mod tests {
         })
     }
 
-    // What a newer version may write: a folder tile holding its own slots (one of them a data
-    // tile), a widget kind without metrics, and a multi tile with a step of an unknown type.
+    // What a newer version may write: a container tile of an unknown type holding its own slots
+    // (one of them a data tile), a widget kind without metrics, and a multi tile with a step of an
+    // unknown type. deck_folder was this example until 0.4.0 made it a known type.
     fn future_actions() -> [serde_json::Value; 3] {
         [
             serde_json::json!({
-                "type": "deck_folder", "name": "Tools", "depth": 1,
+                "type": "deck_carousel", "name": "Tools", "depth": 1,
                 "slots": { "0": slot("in1", serde_json::json!({ "type": "url", "url": "https://example.com" })),
                            "1": slot("in2", data_tile(Some(true))) },
                 "ratio": 0.5
@@ -1504,6 +1562,243 @@ mod tests {
         assert_eq!(imported.autostart, None);
         let saved = import_config_in(&dir, disk, |_| imported).unwrap();
         assert_eq!(saved.autostart, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fn folder(slots: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "type": "deck_folder", "slots": slots })
+    }
+
+    // A chain of `levels` folders, each holding a URL tile in slot 0 and the next folder in slot 1.
+    fn folder_chain(levels: usize) -> serde_json::Value {
+        let mut inner = serde_json::json!({ "0": slot("leaf", serde_json::json!({ "type": "url", "url": "https://deep" })) });
+        for level in (1..=levels).rev() {
+            let f = folder(inner);
+            inner = serde_json::json!({
+                "0": slot(&format!("u{level}"), serde_json::json!({ "type": "url", "url": format!("https://l{level}") })),
+                "1": slot(&format!("f{level}"), f),
+            });
+        }
+        inner["1"].clone()
+    }
+
+    fn count_tiles(items: &mut dyn Iterator<Item = &ButtonItem>) -> usize {
+        items
+            .map(|item| match &item.action {
+                ButtonAction::DeckFolder { slots, .. } => 1 + count_tiles(&mut slots.values()),
+                _ => 1,
+            })
+            .sum()
+    }
+
+    // Levels of folders from `item` down (0 when it is not a folder).
+    fn folder_height(item: &ButtonItem) -> usize {
+        match &item.action {
+            ButtonAction::DeckFolder { slots, .. } => 1 + slots.values().map(folder_height).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn folders_round_trip_with_nested_tiles_unknown_tiles_and_unknown_fields() {
+        let dir = test_dir("folder_round_trip");
+        let [carousel, graph, _] = future_actions();
+        let tree = serde_json::json!({
+            "type": "deck_folder", "autoReturn": "off", "future": { "x": [1, 2] },
+            "slots": {
+                "0": slot("in-url", serde_json::json!({ "type": "url", "url": "https://example.com" })),
+                "1": slot("in-data", data_tile(Some(true))),
+                "2": slot("in-graph", graph.clone()),
+                "3": slot("in-sub", folder(serde_json::json!({ "4": slot("in-carousel", carousel.clone()) }))),
+                "7": slot("in-page", serde_json::json!({ "type": "page", "pageIndex": 1 }))
+            }
+        });
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("folder", tree.clone());
+        json["vault"] = serde_json::json!([slot("vault-folder", folder(serde_json::json!({})))]);
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(backups_in(&dir, "corrupt").is_empty());
+        let ButtonAction::DeckFolder { slots, extra } = &cfg.pages[0].slots["0"].action else {
+            panic!("folder did not load as a folder")
+        };
+        // The folder stays a folder; only the unknown tiles inside become Unsupported.
+        assert!(matches!(slots["0"].action, ButtonAction::Url { .. }));
+        assert!(matches!(slots["1"].action, ButtonAction::Widget { .. }));
+        assert!(matches!(slots["2"].action, ButtonAction::Unsupported(_)));
+        assert!(matches!(slots["7"].action, ButtonAction::Page { page_index: 1 }));
+        let ButtonAction::DeckFolder { slots: sub, .. } = &slots["3"].action else { panic!("nested folder") };
+        assert!(matches!(sub["4"].action, ButtonAction::Unsupported(_)));
+        assert!(!extra.contains_key("type") && !extra.contains_key("slots"));
+        assert_eq!(extra["autoReturn"], "off");
+
+        save_config_to_dir(&dir, &cfg).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["pages"][0]["slots"]["0"]["action"], tree);
+        assert_eq!(saved, json);
+        // A folder written without slots loads as an empty folder.
+        let bare: ButtonAction = serde_json::from_value(serde_json::json!({ "type": "deck_folder" })).unwrap();
+        assert!(matches!(bare, ButtonAction::DeckFolder { ref slots, .. } if slots.is_empty()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_folders_and_broken_tiles_inside_folders_still_count_as_corrupt() {
+        for bad in [
+            serde_json::json!({ "type": "deck_folder", "slots": "not a map" }),
+            serde_json::json!({ "type": "deck_folder", "slots": [1, 2] }),
+            folder(serde_json::json!({ "0": slot("b", serde_json::json!({ "type": "url" })) })),
+            folder(serde_json::json!({ "0": slot("b", folder(serde_json::json!({ "0": { "id": "no-label" } }))) })),
+        ] {
+            assert!(serde_json::from_value::<ButtonAction>(bad.clone()).is_err(), "{bad}");
+        }
+        let dir = test_dir("broken_folder");
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("f", folder(serde_json::json!({ "0": slot("b", serde_json::json!({ "type": "page", "pageIndex": "two" })) })));
+        fs::write(dir.join("config.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+        let (_, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_some());
+        assert_eq!(backups_in(&dir, "corrupt").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_deeper_than_the_limit_move_to_the_vault_with_every_tile() {
+        let max = MAX_FOLDER_DEPTH;
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        // Past twice the limit on a page (its moved part is still too deep once), 2 past it in the vault
+        json["pages"][0]["slots"]["0"] = folder_chain(2 * max + 2);
+        json["vault"] = serde_json::json!([folder_chain(max + 2)]);
+        let cfg: DeckConfig = serde_json::from_value(json).unwrap();
+        let before = count_tiles(&mut cfg.pages.iter().flat_map(|p| p.slots.values()).chain(cfg.vault.iter()));
+
+        let out = sanitize_config(cfg);
+        let after = count_tiles(&mut out.pages.iter().flat_map(|p| p.slots.values()).chain(out.vault.iter()));
+        assert_eq!(before, after, "no tile may be lost");
+        assert_eq!(folder_height(&out.pages[0].slots["0"]), MAX_FOLDER_DEPTH);
+        assert!(out.vault.iter().all(|item| folder_height(item) <= MAX_FOLDER_DEPTH));
+        // The vault's own chain stays first (levels 1..max kept). Then come the page chain's level
+        // max + 1, the vault chain's level max + 1, and the page chain's level 2 * max + 1 (level
+        // max + 1 of the moved part).
+        let ids: Vec<String> = out.vault.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids, ["f1".to_string(), format!("f{}", max + 1), format!("f{}", max + 1), format!("f{}", 2 * max + 1)]);
+        // Within limits nothing changes, and a second pass is a no-op.
+        let again = sanitize_config(out.clone());
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&out).unwrap());
+    }
+
+    // Nesting depth of a JSON value, counted the way serde_json's recursion limit counts it
+    fn json_depth(v: &serde_json::Value) -> usize {
+        match v {
+            serde_json::Value::Array(a) => 1 + a.iter().map(json_depth).max().unwrap_or(0),
+            serde_json::Value::Object(o) => 1 + o.values().map(json_depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_file_with_folders_at_the_limit_loads_and_saves_and_one_level_more_moves_to_the_vault() {
+        let max = MAX_FOLDER_DEPTH;
+        for (levels, page_height, vault_len) in [(max, max, 0), (max + 1, max, 1)] {
+            let dir = test_dir(&format!("folder_limit_{levels}"));
+            let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+            json["pages"][0]["slots"]["0"] = folder_chain(levels);
+            // The deepest file the app may meet, with the IPC wrapper of save_config_cmd on top,
+            // stays well inside serde_json's limit of 128.
+            assert!(json_depth(&serde_json::json!({ "config": json })) < 100, "{levels} levels");
+            fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+            let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+            assert!(notice.is_none(), "{levels} levels: no reset");
+            assert!(backups_in(&dir, "corrupt").is_empty());
+            assert_eq!(folder_height(&cfg.pages[0].slots["0"]), page_height);
+            assert_eq!(cfg.vault.len(), vault_len);
+
+            save_config_to_dir(&dir, &cfg).unwrap();
+            let (again, notice) = load_or_recover_config_in(&dir).unwrap();
+            assert!(notice.is_none());
+            assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&cfg).unwrap());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn imports_unconfirm_data_tiles_inside_folders_and_unknown_tiles_in_folders() {
+        let [carousel, ..] = future_actions();
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("f", folder(serde_json::json!({
+            "0": slot("d", data_tile(Some(true))),
+            "1": slot("sub", folder(serde_json::json!({ "2": slot("d2", data_tile(Some(true))) }))),
+            "3": slot("c", carousel),
+        })));
+        json["vault"] = serde_json::json!([slot("vf", folder(serde_json::json!({ "0": slot("d3", data_tile(None)) })))]);
+        let mut cfg: DeckConfig = serde_json::from_value(json).unwrap();
+        unconfirm_data_tiles(&mut cfg);
+        let out = serde_json::to_value(&cfg).unwrap();
+        let f = &out["pages"][0]["slots"]["0"]["action"]["slots"];
+        assert_eq!(f["0"]["action"]["confirmed"], false);
+        assert_eq!(f["1"]["action"]["slots"]["2"]["action"]["confirmed"], false);
+        assert_eq!(f["3"]["action"]["slots"]["1"]["action"]["confirmed"], false);
+        assert_eq!(out["vault"][0]["action"]["slots"]["0"]["action"]["confirmed"], false);
+        assert_eq!(f["0"]["action"]["rows"], data_tile(None)["rows"]);
+    }
+
+    #[test]
+    fn imports_with_deep_folders_keep_every_tile_and_unconfirm_data_tiles_inside() {
+        let dir = test_dir("import_folders");
+        save_config_to_dir(&dir, &DeckConfig::default()).unwrap();
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        let mut chain = folder_chain(MAX_FOLDER_DEPTH + 2);
+        // A data tile in the last level, past the limit
+        let mut at = &mut chain;
+        for _ in 0..MAX_FOLDER_DEPTH + 1 {
+            at = &mut at["action"]["slots"]["1"];
+        }
+        at["action"]["slots"]["2"] = slot("deep-data", data_tile(Some(true)));
+        json["pages"][0]["slots"]["0"] = chain;
+        let mut file: DeckConfig = serde_json::from_value(json).unwrap();
+        let before = count_tiles(&mut file.pages.iter().flat_map(|p| p.slots.values()).chain(file.vault.iter()));
+        // What import_config_file does before handing the file over
+        unconfirm_data_tiles(&mut file);
+        let saved = import_config_in(&dir, DeckConfig::default(), |_| file).unwrap();
+
+        let after = count_tiles(&mut saved.pages.iter().flat_map(|p| p.slots.values()).chain(saved.vault.iter()));
+        assert_eq!(before, after);
+        assert_eq!(folder_height(&saved.pages[0].slots["0"]), MAX_FOLDER_DEPTH);
+        assert_eq!(saved.vault.len(), 1);
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        // Level max + 1 moved to the vault as level 1; the data tile sat one level below, now level 2
+        let deep = &disk["vault"][0]["action"]["slots"]["1"]["action"]["slots"]["2"]["action"];
+        assert_eq!(deep["kind"], "data");
+        assert_eq!(deep["confirmed"], false);
+        assert_eq!(backups_in(&dir, "before-import").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_written_by_0_3_6_loads_and_saves_unchanged() {
+        // The shape 0.3.6 writes: version 1, no folders, a data tile, a tile of a type 0.3.6 kept
+        // as unknown, and a page tile. 0.4.0 must neither change nor reset any of it.
+        let dir = test_dir("from_0_3_6");
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot("a", serde_json::json!({
+            "type": "app", "exe": "C:\\Windows\\notepad.exe", "args": "", "workDir": "", "procName": "notepad",
+            "classHint": "", "titleHint": "", "toggleMinimize": false
+        }));
+        json["pages"][0]["slots"]["1"] = slot("d", data_tile(Some(true)));
+        json["pages"][0]["slots"]["2"] = slot("p", serde_json::json!({ "type": "page", "pageIndex": 1 }));
+        json["pages"][0]["slots"]["3"] = slot("x", future_actions()[0].clone());
+        json["vault"] = serde_json::json!([slot("v", serde_json::json!({ "type": "folder", "path": "C:\\" }))]);
+        json["language"] = "ko".into();
+        assert_eq!(json["version"], 1);
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        save_config_to_dir(&dir, &cfg).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved, json);
         let _ = fs::remove_dir_all(&dir);
     }
 }

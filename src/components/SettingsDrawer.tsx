@@ -6,6 +6,7 @@ import {
 } from "@tauri-apps/plugin-dialog";
 import { Download, FolderOpen, Image as ImageIcon, Plus, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { api } from "../api";
+import { allTiles, mapTilesDeep, pageAfterDelete } from "../deckFolder";
 import { toLanguage, useI18n } from "../i18n";
 import type { DeckConfig, DiscordState, EnvInfo, UpdateInfo } from "../types";
 
@@ -96,7 +97,8 @@ export const SettingsDrawer: React.FC<Props> = ({
       const confirmed = await confirmDialog(
         t("settings.deletePageConfirm", {
           name: config.pages[idx].name,
-          count: Object.keys(config.pages[idx].slots).length,
+          // Tiles inside folders go with the page too
+          count: allTiles(config.pages[idx].slots).length,
         }),
         {
           title: t("settings.deletePage"),
@@ -116,22 +118,16 @@ export const SettingsDrawer: React.FC<Props> = ({
       const nextPi = pi === idx ? Math.min(idx, config.pages.length - 2) : pi > idx ? pi - 1 : pi;
       return nextPi === pi ? item : { ...item, action: { type: "page" as const, pageIndex: nextPi } };
     };
+    // Page tiles inside folders, and inside folders in the vault, point at pages as well
     const nextPages = config.pages
       .filter((_, i) => i !== idx)
-      .map((p) => {
-        const nextSlots: typeof p.slots = {};
-        for (const [k, v] of Object.entries(p.slots)) {
-          nextSlots[k] = remapPageAction(v);
-        }
-        return { ...p, slots: nextSlots };
-      });
-    const nextVault = config.vault?.map(remapPageAction);
+      .map((p) => ({ ...p, slots: mapTilesDeep(p.slots, remapPageAction) }));
+    const nextVault = config.vault?.map((v) =>
+      mapTilesDeep({ v }, remapPageAction).v
+    );
     onChange({ ...config, pages: nextPages, ...(nextVault ? { vault: nextVault } : {}) });
-    if (idx < currentPageIndex) {
-      onSwitchPage(Math.max(0, currentPageIndex - 1));
-    } else if (currentPageIndex >= nextPages.length) {
-      onSwitchPage(nextPages.length - 1);
-    }
+    const next = pageAfterDelete(currentPageIndex, idx, config.pages.length);
+    if (next !== null) onSwitchPage(next);
   };
 
   const handleRenamePage = (idx: number, name: string) => {

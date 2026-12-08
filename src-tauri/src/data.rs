@@ -8,7 +8,7 @@ use crate::config;
 use crate::net::{self, NetError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -78,10 +78,14 @@ impl LocalUrl {
     }
 
     // Backoff after a refused connection covers every URL of the same server.
-    fn origin(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+    fn origin(&self) -> Origin {
+        (self.host, self.port)
     }
 }
+
+/// Host spelling and port. A spelling can fail while another reaches the server (`localhost`
+/// tries `[::1]` first), so reachability is kept per origin.
+type Origin = (&'static str, u16);
 
 impl std::fmt::Display for LocalUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -134,7 +138,8 @@ pub enum Status {
     Ok,
     /// Not fetched yet.
     Pending,
-    /// Nothing answered: not running, wrong port, connection refused or timed out.
+    /// Nothing answered: not running, wrong port, connection refused or timed out, or the
+    /// server broke the answer off.
     Unreachable,
     /// The server answered, but the pointer finds nothing (or the source says the item is gone).
     Missing,
@@ -148,8 +153,11 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Fail {
+    /// Nothing listens: every URL of the server backs off together.
     Unreachable(String),
     Timeout,
+    /// The server took the request and broke the answer off: this URL alone backs off.
+    Dropped(String),
     Missing,
     Format(String),
     /// HTTP status, 401 or 403.
@@ -161,6 +169,7 @@ impl From<NetError> for Fail {
         match e {
             NetError::Connect(m) => Fail::Unreachable(m),
             NetError::Timeout => Fail::Timeout,
+            NetError::Dropped(m) => Fail::Dropped(m),
             NetError::Status(s @ (401 | 403)) => Fail::Auth(s),
             NetError::Status(s) => Fail::Format(format!("HTTP {s}")),
             NetError::TooLarge => Fail::Format("response over 1 MiB".into()),
@@ -184,6 +193,7 @@ impl DataValue {
         match fail {
             Fail::Unreachable(m) => DataValue::status(Status::Unreachable, Some(m.clone())),
             Fail::Timeout => DataValue::status(Status::Unreachable, Some("timeout".into())),
+            Fail::Dropped(m) => DataValue::status(Status::Unreachable, Some(m.clone())),
             Fail::Missing => DataValue::status(Status::Missing, None),
             Fail::Format(m) => DataValue::status(Status::Format, Some(m.clone())),
             Fail::Auth(s) => DataValue::status(Status::Auth, Some(format!("HTTP {s}"))),
@@ -496,11 +506,41 @@ struct Entry {
     watched_until: Instant,
     next_due: Instant,
     failures: u32,
+    /// A request for this URL is out; it is not sent again until that one lands.
+    in_flight: bool,
+    /// When the login of this URL's port was last saved: a failed request sent before that is
+    /// not counted, the save already asked for the URL again.
+    creds_saved: Option<Instant>,
     result: Option<Result<Value, Fail>>,
 }
 
+impl Entry {
+    fn answered(&self) -> bool {
+        matches!(self.result, Some(Ok(_)))
+    }
+}
+
+/// What the answers so far say about one origin. An origin with no state yet is asked with one
+/// URL first, like a stopped one: a program that is not running costs one refused connection,
+/// not one per URL.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Host {
+    /// Answered (anything but a refused connection): its URLs go out side by side.
+    Up,
+    /// Refused `failures` times in a row, the last time at `since`. One URL tries again at
+    /// `retry_at`, the others wait for its answer.
+    Down { failures: u32, retry_at: Instant, since: Instant },
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, Entry>,
+    hosts: HashMap<Origin, Host>,
+}
+
 struct Shared {
-    entries: Mutex<HashMap<String, Entry>>,
+    /// Watched URLs and server states under one lock, never held during a request.
+    state: Mutex<State>,
     wake: Condvar,
     creds: Mutex<Credentials>,
     /// Folder of the credentials file, asked on every save: switching to portable mode moves the
@@ -538,7 +578,7 @@ impl DataService {
 
     fn start_in(timing: Timing, dir: DataDir) -> DataService {
         let shared = Arc::new(Shared {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::default()),
             wake: Condvar::new(),
             creds: Mutex::new(dir().as_deref().map(load_credentials).unwrap_or_default()),
             dir,
@@ -556,8 +596,8 @@ impl DataService {
             .iter()
             .map(|t| LocalUrl::parse(&t.url).filter(|_| valid_pointer(&t.pointer)))
             .collect();
-        // Shortest interval and any health path asked for each URL in this call.
-        let mut asked: HashMap<String, (Duration, Option<&String>)> = HashMap::new();
+        // The URL, shortest interval and any health path asked for each URL in this call.
+        let mut asked: HashMap<String, (&LocalUrl, Duration, Option<&String>)> = HashMap::new();
         for (t, url) in targets.iter().zip(&parsed) {
             let Some(url) = url else { continue };
             let interval = t
@@ -565,29 +605,37 @@ impl DataService {
                 .map_or(self.timing.min_interval, Duration::from_millis)
                 .clamp(self.timing.min_interval, self.timing.max_interval);
             let health = t.source.as_deref().and_then(source_by_id).and_then(|s| s.health.as_ref());
-            let slot = asked.entry(url.to_string()).or_insert((interval, None));
-            slot.0 = slot.0.min(interval);
-            slot.1 = slot.1.or(health);
+            let slot = asked.entry(url.to_string()).or_insert((url, interval, None));
+            slot.1 = slot.1.min(interval);
+            slot.2 = slot.2.or(health);
         }
 
         let mut wake = false;
-        let mut entries = lock(&self.shared.entries);
-        for (key, (interval, health)) in &asked {
-            let Some(url) = parsed.iter().flatten().find(|u| &u.to_string() == key) else { continue };
-            let e = entries.entry(key.clone()).or_insert_with(|| Entry {
+        let mut state = lock(&self.shared.state);
+        for (key, (url, interval, health)) in asked {
+            let e = state.entries.entry(key).or_insert_with(|| Entry {
                 url: url.clone(),
                 health: None,
-                interval: *interval,
+                interval,
                 watched_until: now,
                 next_due: now,
                 failures: 0,
+                in_flight: false,
+                creds_saved: None,
                 result: None,
             });
             wake |= e.watched_until <= now;
             e.watched_until = now + self.timing.watch_ttl;
-            e.interval = *interval;
+            // A shorter interval counts from the last fetch, not after the longer wait already
+            // planned; a URL backing off keeps its retry time.
+            if interval < e.interval && e.failures == 0 {
+                e.next_due = e.next_due.checked_sub(e.interval - interval).unwrap_or(now);
+                wake = true;
+            }
+            e.interval = interval;
             e.health = health.cloned();
         }
+        let entries = &state.entries;
         let out = targets
             .iter()
             .zip(&parsed)
@@ -600,7 +648,7 @@ impl DataService {
                 },
             })
             .collect();
-        drop(entries);
+        drop(state);
         if wake {
             self.shared.wake.notify_one();
         }
@@ -668,12 +716,17 @@ impl DataService {
         save_credentials(&dir, &next)?;
         *creds = next;
         drop(creds);
-        // Credentials change what a server answers: fetch every URL of that port again now.
+        // Credentials change what a server answers: fetch every URL of that port again now, also
+        // where the server was backing off (it may have been started for this save).
         let now = Instant::now();
-        for e in lock(&self.shared.entries).values_mut().filter(|e| e.url.port == port) {
+        let mut state = lock(&self.shared.state);
+        state.hosts.retain(|origin, _| origin.1 != port);
+        for e in state.entries.values_mut().filter(|e| e.url.port == port) {
             e.next_due = now;
             e.failures = 0;
+            e.creds_saved = Some(now);
         }
+        drop(state);
         self.shared.wake.notify_one();
         Ok(())
     }
@@ -694,78 +747,175 @@ fn fetch_checked(shared: &Shared, url: &LocalUrl, health: Option<&str>) -> Resul
     }
 }
 
-#[derive(Clone, Copy)]
-struct HostBackoff {
-    failures: u32,
-    retry_at: Instant,
+// Requests out at once to one port (the three loopback spellings reach one program). A missing
+// LibreHardwareMonitor sensor holds its request for the whole limit, so the rows of a server no
+// longer wait for each other in turn.
+const HOST_PARALLEL: usize = 4;
+
+// Requests out at once over all ports. Each holds one or two threads (three with a health check),
+// and a missing sensor holds its request for the whole limit; eight lets two servers use their
+// full HOST_PARALLEL side by side.
+const GLOBAL_PARALLEL: usize = 8;
+
+/// URLs to request now, marked in flight. Per port at most HOST_PARALLEL requests are out, and
+/// URLs whose last answer was not a value (never asked yet, failed, or gone) hold at most
+/// HOST_PARALLEL - 1 of them, so a row that answered keeps a slot however many items of its
+/// server are gone. The same rule holds over all ports with GLOBAL_PARALLEL. An origin not known
+/// to be up gets one request at a time, after its retry time if it refused.
+fn take_due(state: &mut State, now: Instant) -> Vec<(String, LocalUrl, Option<String>)> {
+    let State { entries, hosts } = state;
+    // Per port: requests out, and how many of them are for URLs not known to answer
+    let mut busy: HashMap<u16, (usize, usize)> = HashMap::new();
+    // The same over all ports
+    let mut total = (0, 0);
+    let mut asking: HashSet<Origin> = HashSet::new();
+    for e in entries.values().filter(|e| e.in_flight) {
+        let b = busy.entry(e.url.port).or_default();
+        b.0 += 1;
+        b.1 += usize::from(!e.answered());
+        total.0 += 1;
+        total.1 += usize::from(!e.answered());
+        asking.insert(e.url.origin());
+    }
+    let mut due: Vec<(&String, &mut Entry)> = entries
+        .iter_mut()
+        .filter(|(_, e)| !e.in_flight && e.watched_until > now && now >= e.next_due)
+        .collect();
+    due.sort_by_key(|(_, e)| e.next_due);
+    let mut out = Vec::new();
+    for (key, e) in due {
+        let origin = e.url.origin();
+        let one_at_a_time = match hosts.get(&origin) {
+            Some(Host::Up) => false,
+            Some(Host::Down { retry_at, .. }) if now < *retry_at => continue,
+            _ => true,
+        };
+        let b = busy.entry(e.url.port).or_default();
+        let unproven = !e.answered();
+        if (one_at_a_time && asking.contains(&origin))
+            || b.0 >= HOST_PARALLEL
+            || (unproven && b.1 >= HOST_PARALLEL - 1)
+            || total.0 >= GLOBAL_PARALLEL
+            || (unproven && total.1 >= GLOBAL_PARALLEL - 1)
+        {
+            continue;
+        }
+        b.0 += 1;
+        b.1 += usize::from(unproven);
+        total.0 += 1;
+        total.1 += usize::from(unproven);
+        asking.insert(origin);
+        e.in_flight = true;
+        out.push((key.clone(), e.url.clone(), e.health.clone()));
+    }
+    out
 }
 
-fn run_worker(shared: Arc<Shared>, timing: Timing) {
-    let mut hosts: HashMap<String, HostBackoff> = HashMap::new();
-    loop {
-        let due: Vec<(String, LocalUrl, Option<String>)> = {
-            let mut entries = lock(&shared.entries);
-            loop {
-                let now = Instant::now();
-                let retry_at = |u: &LocalUrl| hosts.get(&u.origin()).map_or(now, |h| h.retry_at);
-                entries.retain(|_, e| now.saturating_duration_since(e.watched_until) < timing.forget_after);
-                let watched = || entries.iter().filter(|(_, e)| e.watched_until > now);
-                let due: Vec<_> = watched()
-                    .filter(|(_, e)| now >= e.next_due && now >= retry_at(&e.url))
-                    .map(|(k, e)| (k.clone(), e.url.clone(), e.health.clone()))
-                    .collect();
-                if !due.is_empty() {
-                    break due;
-                }
-                let wait = watched()
-                    .map(|(_, e)| e.next_due.max(retry_at(&e.url)))
-                    .min()
-                    .map_or(Duration::from_secs(60), |at| at.saturating_duration_since(now))
-                    .clamp(Duration::from_millis(10), Duration::from_secs(5));
-                entries = shared.wake.wait_timeout(entries, wait).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+/// Stores the answer to a request sent at `sent` and what it says about its server.
+fn land(state: &mut State, timing: &Timing, key: &str, url: &LocalUrl, sent: Instant, result: Result<Value, Fail>, now: Instant) {
+    let State { entries, hosts } = state;
+    if let Some(e) = entries.get_mut(key) {
+        e.in_flight = false;
+        // Sent with the login from before a save: its failure says nothing about the new one,
+        // and the save already set this URL to go again at once.
+        if result.is_err() && e.creds_saved.is_some_and(|at| sent < at) {
+            return;
+        }
+    }
+    let origin = url.origin();
+    if let Err(Fail::Unreachable(m)) = &result {
+        // Nothing listens there: every URL of that server waits for the same retry. Requests that
+        // were out together when it stopped count as one refusal.
+        let retry_at = match hosts.get(&origin).copied() {
+            Some(Host::Down { retry_at, since, .. }) if since >= sent => retry_at,
+            prev => {
+                let failures = match prev {
+                    Some(Host::Down { failures, .. }) => failures + 1,
+                    _ => 1,
+                };
+                let retry_at = now + backoff(failures, timing.backoff_base, timing.backoff_cap);
+                hosts.insert(origin, Host::Down { failures, retry_at, since: now });
+                retry_at
             }
         };
+        for e in entries.values_mut().filter(|e| e.url.origin() == origin) {
+            e.result = Some(Err(Fail::Unreachable(m.clone())));
+            e.next_due = retry_at;
+        }
+        return;
+    }
+    // Anything else proves the server is up; a timeout or bad answer backs off this URL alone,
+    // so one wrong sensor id never holds back the other rows.
+    hosts.insert(origin, Host::Up);
+    let Some(e) = entries.get_mut(key) else { return };
+    match result {
+        Ok(body) => {
+            e.failures = 0;
+            e.next_due = now + e.interval;
+            e.result = Some(Ok(body));
+        }
+        Err(f) => {
+            e.failures += 1;
+            e.next_due = now + backoff(e.failures, timing.backoff_base, timing.backoff_cap);
+            e.result = Some(Err(f));
+        }
+    }
+}
 
-        let mut down: Vec<String> = Vec::new();
+/// A request that never started (no thread for it): this URL alone waits for its next try. Nothing
+/// reached the server, so what is known about it stays as it was.
+fn give_back(state: &mut State, timing: &Timing, key: &str, fail: Fail, now: Instant) {
+    if let Some(e) = state.entries.get_mut(key) {
+        e.in_flight = false;
+        e.failures += 1;
+        e.next_due = now + backoff(e.failures, timing.backoff_base, timing.backoff_cap);
+        e.result = Some(Err(fail));
+    }
+}
+
+// Hands each due URL to a short-lived thread (no threads stay idle while no tile watches) and
+// sleeps until the next due time or until a request lands.
+fn run_worker(shared: Arc<Shared>, timing: Timing) {
+    let mut state = lock(&shared.state);
+    loop {
+        let now = Instant::now();
+        let State { entries, hosts } = &mut *state;
+        entries.retain(|_, e| now.saturating_duration_since(e.watched_until) < timing.forget_after);
+        hosts.retain(|origin, _| entries.values().any(|e| e.url.origin() == *origin));
+        let due = take_due(&mut state, now);
+        if due.is_empty() {
+            // A due URL held back by the requests out waits for one of them to land, which
+            // wakes this loop; only later times count here.
+            let wait = state
+                .entries
+                .values()
+                .filter(|e| !e.in_flight && e.watched_until > now)
+                .map(|e| match state.hosts.get(&e.url.origin()) {
+                    Some(Host::Down { retry_at, .. }) => e.next_due.max(*retry_at),
+                    _ => e.next_due,
+                })
+                .filter(|&at| at > now)
+                .min()
+                .map_or(Duration::from_secs(60), |at| at.saturating_duration_since(now))
+                .clamp(Duration::from_millis(10), Duration::from_secs(5));
+            state = shared.wake.wait_timeout(state, wait).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+            continue;
+        }
+        drop(state);
         for (key, url, health) in due {
-            let origin = url.origin();
-            // This server refused a connection this round; its URLs were stamped then.
-            if down.contains(&origin) {
-                continue;
-            }
-            let result = fetch_checked(&shared, &url, health.as_deref());
-            let now = Instant::now();
-            let mut entries = lock(&shared.entries);
-            if let Err(Fail::Unreachable(m)) = &result {
-                // Nothing listens there: every URL of that server waits for the same retry, so a
-                // stopped program costs one refused connection per backoff step.
-                let failures = hosts.get(&origin).map_or(0, |h| h.failures) + 1;
-                let retry_at = now + backoff(failures, timing.backoff_base, timing.backoff_cap);
-                hosts.insert(origin.clone(), HostBackoff { failures, retry_at });
-                for e in entries.values_mut().filter(|e| e.url.origin() == origin) {
-                    e.result = Some(Err(Fail::Unreachable(m.clone())));
-                    e.next_due = retry_at;
-                }
-                down.push(origin);
-                continue;
-            }
-            // Anything else proves the server is up; a timeout or bad answer backs off this URL
-            // alone, so one wrong sensor id never holds back the other rows.
-            hosts.remove(&origin);
-            let Some(e) = entries.get_mut(&key) else { continue };
-            match result {
-                Ok(body) => {
-                    e.failures = 0;
-                    e.next_due = now + e.interval;
-                    e.result = Some(Ok(body));
-                }
-                Err(f) => {
-                    e.failures += 1;
-                    e.next_due = now + backoff(e.failures, timing.backoff_base, timing.backoff_cap);
-                    e.result = Some(Err(f));
-                }
+            let sent = Instant::now();
+            let bg = Arc::clone(&shared);
+            let (k, u) = (key.clone(), url.clone());
+            let spawned = thread::Builder::new().name("touchdeck-data".into()).spawn(move || {
+                let result = fetch_checked(&bg, &u, health.as_deref());
+                land(&mut lock(&bg.state), &timing, &k, &u, sent, result, Instant::now());
+                bg.wake.notify_one();
+            });
+            if let Err(e) = spawned {
+                give_back(&mut lock(&shared.state), &timing, &key, Fail::Dropped(format!("worker thread: {e}")), Instant::now());
             }
         }
+        state = lock(&shared.state);
     }
 }
 
@@ -1041,6 +1191,8 @@ mod tests {
         Json(u16, String),
         Raw(u16, Vec<u8>, &'static str),
         Hang,
+        /// Reads the request and closes the connection without a word.
+        Close,
     }
 
     #[derive(Clone, Debug)]
@@ -1110,6 +1262,7 @@ mod tests {
                 thread::sleep(Duration::from_secs(4));
                 return false;
             }
+            Reply::Close => return false,
         };
         let extra = if status == 302 { "Location: /moved\r\n" } else { "" };
         let _ = write!(
@@ -1129,6 +1282,10 @@ mod tests {
             watch_ttl: Duration::from_millis(300),
             forget_after: Duration::from_secs(60),
         }
+    }
+
+    fn in_flight(svc: &DataService) -> usize {
+        lock(&svc.shared.state).entries.values().filter(|e| e.in_flight).count()
     }
 
     fn target(url: &str, pointer: &str, interval_ms: u64) -> DataTarget {
@@ -1190,6 +1347,7 @@ mod tests {
         assert_eq!(status(NetError::TooLarge), (Status::Format, "response over 1 MiB".into()));
         assert_eq!(status(NetError::Timeout), (Status::Unreachable, "timeout".into()));
         assert_eq!(status(NetError::Connect("refused".into())), (Status::Unreachable, "refused".into()));
+        assert_eq!(status(NetError::Dropped("cut".into())), (Status::Unreachable, "cut".into()));
         assert_eq!(serde_json::to_value(Status::Auth).unwrap(), "auth");
     }
 
@@ -1239,7 +1397,7 @@ mod tests {
         let targets = [target(&url.to_string(), "/v", 50), target(&url.with_path("/y").to_string(), "/v", 50)];
         let out = settle(&svc, &targets, Duration::from_secs(5));
         assert!(out.iter().all(|v| v.status == Status::Unreachable));
-        let entries = lock(&svc.shared.entries);
+        let entries = &lock(&svc.shared.state).entries;
         // Both URLs wait for the one server retry, even the one never requested.
         let dues: Vec<_> = entries.values().map(|e| e.next_due).collect();
         assert_eq!(dues[0], dues[1]);
@@ -1273,6 +1431,301 @@ mod tests {
             assert_eq!(fetch_json(&gone, None, TOTAL_TIMEOUT).map(|_| ()), Err(Fail::Timeout));
             assert!(start.elapsed() >= Duration::from_millis(900), "{:?}", start.elapsed());
         }
+    }
+
+    // A server that takes the request and closes without a word is up; one that stopped after
+    // answering on a kept-alive connection is not, even though WinHTTP could have kept that
+    // connection: it connects anew and the connect fails.
+    #[test]
+    fn a_dropped_answer_is_told_from_a_stopped_server() {
+        let mock = Mock::start("127.0.0.1:0", |path| {
+            if path == "/close" { Reply::Close } else { Reply::Json(200, r#"{"v":1}"#.into()) }
+        })
+        .unwrap();
+        let close = LocalUrl::parse(&mock.url("/close")).unwrap();
+        let ok = LocalUrl::parse(&mock.url("/ok")).unwrap();
+        let dropped = |r: Result<Value, Fail>| {
+            // Reported by WinHttpSendRequest or WinHttpReceiveResponse, depending on timing
+            assert!(matches!(&r, Err(Fail::Dropped(m)) if m.contains(": 0x")), "{r:?}");
+        };
+        dropped(fetch_json(&close, None, TOTAL_TIMEOUT));
+        assert!(fetch_json(&ok, None, TOTAL_TIMEOUT).is_ok());
+        dropped(fetch_json(&close, None, TOTAL_TIMEOUT));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            serve_one(&mut stream, &Mutex::new(Vec::new()), &|_| Reply::Json(200, r#"{"v":1}"#.into()));
+            drop(listener);
+            thread::sleep(Duration::from_millis(100));
+            drop(stream);
+        });
+        let url = LocalUrl::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        assert!(fetch_json(&url, None, TOTAL_TIMEOUT).is_ok());
+        srv.join().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(matches!(fetch_json(&url, None, TOTAL_TIMEOUT), Err(Fail::Unreachable(_))));
+    }
+
+    // Fable 0.3.6 review L4: one URL the server drops must not stop the server's other rows.
+    #[test]
+    fn a_dropped_answer_backs_off_that_url_only() {
+        let mock = Mock::start("127.0.0.1:0", |path| {
+            if path == "/close" { Reply::Close } else { Reply::Json(200, r#"{"v":1}"#.into()) }
+        })
+        .unwrap();
+        let svc = DataService::start_with(Timing { watch_ttl: Duration::from_secs(5), ..fast() }, None);
+        let targets = [target(&mock.url("/close"), "/v", 50), target(&mock.url("/ok"), "/v", 50)];
+        settle(&svc, &targets, Duration::from_secs(5));
+        let before = mock.hits("/ok");
+        thread::sleep(Duration::from_millis(1000));
+        let out = svc.values(&targets);
+        assert_eq!(out[0].status, Status::Unreachable);
+        assert!(out[0].message.as_deref().is_some_and(|m| m.contains(": 0x")), "{:?}", out[0]);
+        assert_eq!(out[1].value, Some(Scalar::Number(1.0)), "{:?}", out[1]);
+        // 50 ms interval: about 20 in a second when nothing holds it back
+        assert!(mock.hits("/ok") - before >= 8, "ok hits {}", mock.hits("/ok") - before);
+    }
+
+    // Neon 0.3.6 review M-6: rows of a sensor that no longer exists hang a second each; the
+    // server's other rows keep their schedule meanwhile, and no more than HOST_PARALLEL
+    // requests of a server are out at once.
+    #[test]
+    fn missing_items_do_not_hold_back_the_other_rows_of_their_server() {
+        let mock = Mock::start("127.0.0.1:0", |path| {
+            if path.starts_with("/gone") { Reply::Hang } else { Reply::Json(200, r#"{"v":1}"#.into()) }
+        })
+        .unwrap();
+        let svc = DataService::start_with(Timing { watch_ttl: Duration::from_secs(10), ..fast() }, None);
+        let mut targets: Vec<_> = (0..6).map(|i| target(&mock.url(&format!("/gone{i}")), "/v", 50)).collect();
+        targets.push(target(&mock.url("/ok"), "/v", 50));
+        let start = Instant::now();
+        let mut peak = 0;
+        while start.elapsed() < Duration::from_secs(3) {
+            svc.values(&targets);
+            peak = peak.max(in_flight(&svc));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(peak <= HOST_PARALLEL, "peak {peak}");
+        // Serially each round waits 6 s for the missing rows; side by side the healthy row keeps
+        // its 50 ms interval once it has answered (about 50 in the 2.5 s after the first round).
+        assert!(mock.hits("/ok") >= 15, "ok hits {}", mock.hits("/ok"));
+        assert!((0..6).all(|i| mock.hits(&format!("/gone{i}")) >= 1));
+    }
+
+    fn idle_entry(spelling: &str, path: &str, answered: bool, now: Instant) -> Entry {
+        Entry {
+            url: LocalUrl::parse(&format!("http://{spelling}:9000{path}")).unwrap(),
+            health: None,
+            interval: Duration::from_millis(50),
+            watched_until: now + Duration::from_secs(1),
+            next_due: now,
+            failures: 0,
+            in_flight: false,
+            creds_saved: None,
+            result: answered.then_some(Ok(Value::Null)),
+        }
+    }
+
+    // A stopped program costs one refused connection per backoff step, as when the worker asked
+    // one URL after another; a server that answers gets up to HOST_PARALLEL requests at once.
+    #[test]
+    fn a_server_not_known_up_is_asked_once_and_an_up_one_up_to_the_cap() {
+        let now = Instant::now();
+        let origin = ("127.0.0.1", 9000);
+        // The first `unproven` URLs have not answered with a value last time.
+        let with = |unproven: usize, host: Option<Host>| {
+            let mut s = State::default();
+            for i in 0..6 {
+                s.entries.insert(format!("u{i}"), idle_entry("127.0.0.1", &format!("/u{i}"), i >= unproven, now));
+            }
+            if let Some(h) = host {
+                s.hosts.insert(origin, h);
+            }
+            s
+        };
+        // Never asked, or refused and its retry time come: one request, the rest wait for it.
+        assert_eq!(take_due(&mut with(0, None), now).len(), 1);
+        let down = |retry_at| Some(Host::Down { failures: 2, retry_at, since: now });
+        assert_eq!(take_due(&mut with(0, down(now)), now).len(), 1);
+        assert!(take_due(&mut with(0, down(now + Duration::from_secs(1))), now).is_empty());
+        // Up: up to the cap, and nothing more while those are out.
+        let mut up = with(0, Some(Host::Up));
+        assert_eq!(take_due(&mut up, now).len(), HOST_PARALLEL);
+        assert!(take_due(&mut up, now).is_empty());
+        // Five URLs without a value take three slots at most; the one that answered gets the fourth.
+        let mut mixed = with(5, Some(Host::Up));
+        let picked = take_due(&mut mixed, now);
+        assert_eq!(picked.len(), HOST_PARALLEL);
+        assert!(picked.iter().any(|(k, ..)| k == "u5"));
+        // Another spelling of the port shares its cap.
+        let mut shared = with(0, Some(Host::Up));
+        for i in 0..3 {
+            let mut e = idle_entry("localhost", &format!("/l{i}"), true, now);
+            e.in_flight = true;
+            shared.entries.insert(format!("l{i}"), e);
+        }
+        assert_eq!(take_due(&mut shared, now).len(), 1);
+    }
+
+    #[test]
+    fn refusals_of_requests_out_together_are_one_backoff_step() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let timing = fast();
+        let mut s = State::default();
+        for key in ["u0", "u1"] {
+            let mut e = idle_entry("127.0.0.1", &format!("/{key}"), true, t0);
+            e.in_flight = true;
+            s.entries.insert(key.into(), e);
+        }
+        s.hosts.insert(("127.0.0.1", 9000), Host::Up);
+        let url = |key: &str| s_url(key);
+        let refused = || Err(Fail::Unreachable("refused".into()));
+        land(&mut s, &timing, "u0", &url("u0"), t0, refused(), t0 + ms(10));
+        land(&mut s, &timing, "u1", &url("u1"), t0, refused(), t0 + ms(20));
+        let first = Host::Down { failures: 1, retry_at: t0 + ms(110), since: t0 + ms(10) };
+        assert_eq!(s.hosts[&("127.0.0.1", 9000)], first);
+        assert!(s.entries.values().all(|e| e.next_due == t0 + ms(110) && !e.in_flight));
+        // The retry, sent after that, is the next step.
+        land(&mut s, &timing, "u0", &url("u0"), t0 + ms(110), refused(), t0 + ms(120));
+        assert!(matches!(s.hosts[&("127.0.0.1", 9000)], Host::Down { failures: 2, .. }));
+        // Any answer ends it.
+        land(&mut s, &timing, "u0", &url("u0"), t0 + ms(320), Err(Fail::Timeout), t0 + ms(330));
+        assert_eq!(s.hosts[&("127.0.0.1", 9000)], Host::Up);
+    }
+
+    fn s_url(key: &str) -> LocalUrl {
+        LocalUrl::parse(&format!("http://127.0.0.1:9000/{key}")).unwrap()
+    }
+
+    // 0.4.0 review (Neon M-1, Fable L4): a refusal of a request sent with the login before a save
+    // neither starts a backoff nor marks the server down; one sent after the save still does.
+    #[test]
+    fn a_refusal_sent_before_a_login_save_does_not_back_off() {
+        let dir = test_dir("creds_stale");
+        let svc = DataService::start_with(fast(), Some(dir.clone()));
+        let t0 = Instant::now();
+        {
+            let mut s = lock(&svc.shared.state);
+            for key in ["u0", "u1"] {
+                let mut e = idle_entry("127.0.0.1", &format!("/{key}"), true, t0);
+                // Out of the worker's reach: only this test lands it
+                e.watched_until = t0;
+                e.in_flight = true;
+                s.entries.insert(key.into(), e);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+        svc.set_credentials(9000, "user", "pass").unwrap();
+        let saved = Instant::now();
+        let mut s = lock(&svc.shared.state);
+        land(&mut s, &fast(), "u0", &s_url("u0"), t0, Err(Fail::Auth(401)), saved + Duration::from_millis(10));
+        land(&mut s, &fast(), "u1", &s_url("u1"), t0, Err(Fail::Unreachable("refused".into())), saved + Duration::from_millis(20));
+        assert!(s.hosts.is_empty(), "{:?}", s.hosts);
+        for key in ["u0", "u1"] {
+            let e = &s.entries[key];
+            assert!(!e.in_flight && e.failures == 0 && e.next_due <= saved, "{key}: failures {} due later", e.failures);
+        }
+        // A request sent after the save tells about the new login.
+        let after = saved + Duration::from_millis(30);
+        land(&mut s, &fast(), "u0", &s_url("u0"), after, Err(Fail::Auth(401)), after + Duration::from_millis(10));
+        assert_eq!(s.entries["u0"].failures, 1);
+        assert!(s.entries["u0"].next_due > after);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 0.4.0 review (Neon M-2, Fable L10): requests out at once are capped over all ports, and URLs
+    // that have not answered never take the last slot, so a row that answered still gets one.
+    #[test]
+    fn requests_out_at_once_are_capped_over_all_ports() {
+        let now = Instant::now();
+        let mut s = State::default();
+        for port in 9001..9005u16 {
+            for i in 0..4 {
+                let mut e = idle_entry("127.0.0.1", &format!("/u{i}"), i == 3, now);
+                e.url = LocalUrl::parse(&format!("http://127.0.0.1:{port}/u{i}")).unwrap();
+                s.entries.insert(format!("{port}/u{i}"), e);
+            }
+            s.hosts.insert(("127.0.0.1", port), Host::Up);
+        }
+        let picked = take_due(&mut s, now);
+        assert_eq!(picked.len(), GLOBAL_PARALLEL, "{:?}", picked.iter().map(|p| &p.0).collect::<Vec<_>>());
+        let answered = picked.iter().filter(|(k, ..)| k.ends_with("/u3")).count();
+        assert!(answered >= 1, "no slot for a row that answered");
+        assert!(take_due(&mut s, now).is_empty());
+    }
+
+    // 0.4.0 review (Fable L7, Neon M-2): a request that could not start backs off its URL alone
+    // and leaves the server's state as it was (it is not taken as an answer).
+    #[test]
+    fn a_request_that_never_started_leaves_the_server_state() {
+        let now = Instant::now();
+        let timing = fast();
+        for host in [None, Some(Host::Down { failures: 2, retry_at: now, since: now })] {
+            let mut s = State::default();
+            let mut e = idle_entry("127.0.0.1", "/u0", false, now);
+            e.in_flight = true;
+            s.entries.insert("u0".into(), e);
+            if let Some(h) = host {
+                s.hosts.insert(("127.0.0.1", 9000), h);
+            }
+            give_back(&mut s, &timing, "u0", Fail::Dropped("worker thread: test".into()), now);
+            assert_eq!(s.hosts.get(&("127.0.0.1", 9000)).copied(), host);
+            let e = &s.entries["u0"];
+            assert!(!e.in_flight && e.failures == 1 && e.next_due == now + timing.backoff_base);
+            assert!(matches!(e.result, Some(Err(Fail::Dropped(_)))));
+        }
+    }
+
+    // Neon 0.3.6 review M-7: a shorter interval counts from the last fetch, not after the longer
+    // wait already planned.
+    #[test]
+    fn a_shorter_interval_applies_at_once() {
+        let mock = Mock::start("127.0.0.1:0", |_| Reply::Json(200, r#"{"v":1}"#.into())).unwrap();
+        let svc = DataService::start_with(fast(), None);
+        let url = mock.url("/v");
+        settle(&svc, &[target(&url, "/v", 30_000)], Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(mock.hits("/v"), 1);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            svc.values(&[target(&url, "/v", 50)]);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mock.hits("/v") >= 4, "hits {}", mock.hits("/v"));
+    }
+
+    // Neon 0.3.6 review M-7: saving a login retries a server that was backing off at once, so a
+    // program started together with the save shows its values without waiting out the backoff.
+    #[test]
+    fn saving_a_login_ends_the_backoff_of_its_server() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dir = test_dir("creds_backoff");
+        let svc = DataService::start_with(
+            Timing { backoff_base: Duration::from_secs(10), backoff_cap: Duration::from_secs(30), watch_ttl: Duration::from_secs(5), ..fast() },
+            Some(dir.clone()),
+        );
+        let targets = [target(&format!("http://127.0.0.1:{port}/v"), "/v", 50)];
+        assert_eq!(settle(&svc, &targets, Duration::from_secs(5))[0].status, Status::Unreachable);
+        let Some(mock) = Mock::start(&format!("127.0.0.1:{port}"), |_| Reply::Json(200, r#"{"v":1}"#.into())) else {
+            return;
+        };
+        svc.set_credentials(port, "user", "pass").unwrap();
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while last[0].status != Status::Ok && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].value, Some(Scalar::Number(1.0)), "{:?} after {:?}", last[0], start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        // The refused request given up before the save may still reach the new server: WinHTTP
+        // keeps retrying the connect for about 2 s on its own thread (see net::get).
+        assert!(lock(&mock.seen).iter().any(|s| s.auth.as_deref() == Some("Basic dXNlcjpwYXNz")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

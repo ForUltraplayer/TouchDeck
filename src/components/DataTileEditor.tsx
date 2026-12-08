@@ -1,18 +1,22 @@
 /**
  * @file DataTileEditor.tsx
  * @brief Editor section of a hardware tile on a data source (the source card is picked by the
- *        button editor): what to install, where to get it and how to set it up, the connection
- *        check, the sensor picker (a step over the whole editor card), manual URL entry, the shown
- *        rows with their digits and colors, the refresh interval and the review of an imported
- *        tile's URLs.
+ *        button editor). Data tab: the connection state in one line over a fold with what to
+ *        install, where to get it, how to set it up, the address, firewall and login; the sensor
+ *        list with search, type filter and device tabs counting the picks (also shown over the
+ *        whole editor card for a long list) and manual URL entry. Shown items tab: the rows, moved
+ *        by dragging their handle or with up and down buttons, with their digits and a color
+ *        popover, and the refresh interval. Both tabs show the review of an imported tile's URLs.
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   ExternalLink,
-  ListChecks,
+  GripVertical,
+  Maximize2,
   Plus,
   RefreshCw,
   ShieldBan,
@@ -21,7 +25,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { api } from "../api";
-import { ColorPicker } from "./ColorPicker";
+import { ColorPopover } from "./ColorPicker";
 import {
   DATA_INTERVALS,
   dataKey,
@@ -33,23 +37,27 @@ import {
   isPointer,
   MANUAL_SOURCE,
   MAX_DATA_ROWS,
+  moveItem,
+  originOf,
   OTHER_DEVICE,
+  pickedPerDevice,
   portOf,
   rowFromItem,
+  rowsToRead,
   type DataCredentialInfo,
   type DataRow,
   type DataSourceDef,
   type DataStatus,
   type DataValueState,
+  type DataWidget,
   type FirewallStatus,
   type SourceItem,
   type SourceProbe,
 } from "../dataTile";
+import type { EditorTab } from "../editorTabs";
 import { isTKey, useI18n, type TKey } from "../i18n";
+import { keepEnter } from "../keepEnter";
 import { DATA_STATUS_KEYS } from "./DataTileBody";
-import type { ButtonAction } from "../types";
-
-type DataWidget = Extract<ButtonAction, { type: "widget" }>;
 
 interface Props {
   action: DataWidget;
@@ -59,6 +67,8 @@ interface Props {
   mode: string;
   // The tile's text color, used by a row without its own color
   textColor: string;
+  // Editor tab shown: the data part and the rows part are hidden, not unmounted, on other tabs
+  tab: EditorTab;
 }
 
 const DIGITS = [0, 1, 2, 3];
@@ -72,19 +82,12 @@ const HINT_KEYS: Partial<Record<DataStatus, TKey>> = {
   invalid: "data.urlInvalid",
 };
 
-const originOf = (url: string) => /^http:\/\/[^/?]*/i.exec(url)?.[0] ?? "";
-
-// These boxes sit inside the editor <form>; Enter would save the tile and close it.
-const keepEnter = (e: React.KeyboardEvent) => {
-  if (e.key === "Enter") e.preventDefault();
-};
-
 const StatusBadge: React.FC<{ status: DataStatus }> = ({ status }) => {
   const { t } = useI18n();
   return <span className={`data-status data-status-${status}`}>{t(DATA_STATUS_KEYS[status])}</span>;
 };
 
-export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mode, textColor }) => {
+export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mode, textColor, tab }) => {
   const { t, language } = useI18n();
   const rows = action.rows ?? [];
   const confirmed = action.confirmed === true;
@@ -104,6 +107,8 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
   const [authError, setAuthError] = useState("");
   // The login form is folded away: LHM 0.9.6 breaks a saved login on restart (LHM issue #1552)
   const [authOpen, setAuthOpen] = useState(false);
+  // Connection setup fold; null follows the check: folded once it is OK or while one is on its way
+  const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
   const [firewall, setFirewall] = useState<FirewallStatus | null>(null);
   const [firewallBusy, setFirewallBusy] = useState(false);
   const [firewallError, setFirewallError] = useState("");
@@ -117,9 +122,20 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
   const [kind, setKind] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [advanced, setAdvanced] = useState(false);
-  // Current number of each row, for the digits choice
+  // Current number of each row, for the digits choice. Each row is asked once, a failed one too;
+  // on a tile under review only rows added since the editor opened (the ones it had then: held).
   const [rowValues, setRowValues] = useState<Record<string, number>>({});
+  const askedRows = useRef(new Set<string>());
+  const [heldRows] = useState(() => new Set(rows.map((r) => dataKey(r.url, r.pointer))));
+  // A row dragged by its handle: where it started, where it would land, how far the pointer moved
+  const [drag, setDrag] = useState<{ from: number; to: number; dy: number; startY: number; pointerId: number } | null>(
+    null
+  );
+  const rowList = useRef<HTMLDivElement>(null);
+  const browserBox = useRef<HTMLDivElement>(null);
   const anchor = useRef<HTMLSpanElement>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
+  const pickerBox = useRef<HTMLDivElement>(null);
   // Only the latest connection check and preview may land
   const probeSeq = useRef(0);
   const previewSeq = useRef(0);
@@ -203,24 +219,31 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
     // Not on every keystroke of the address: the check button does that.
   }, [source?.id]);
 
-  // Same rule as the tile: an imported tile under review sends nothing.
-  const rowKeys = rows.map((r) => dataKey(r.url, r.pointer)).join("\n");
+  // Same rule as the tile: an imported tile under review sends nothing for the addresses it came
+  // with. The set of rows, not their order, starts a read: moving a row asks nothing.
+  const rowSet = Array.from(new Set(rows.map((r) => dataKey(r.url, r.pointer)))).sort().join("\n");
   useEffect(() => {
-    if (!allowedAtOpen) return;
-    rows
-      .slice(0, MAX_DATA_ROWS)
-      .filter((r) => isLoopbackUrl(r.url) && isPointer(r.pointer) && !(dataKey(r.url, r.pointer) in rowValues))
-      .forEach((r) =>
-        api
-          .testDataUrl(r.url, r.pointer)
-          .then(({ status, value }) => {
-            if (status === "ok" && typeof value === "number") {
-              setRowValues((prev) => ({ ...prev, [dataKey(r.url, r.pointer)]: value }));
-            }
-          })
-          .catch(() => {})
-      );
-  }, [rowKeys]);
+    if (!allowed) return;
+    rowsToRead(rows.slice(0, MAX_DATA_ROWS), askedRows.current, allowedAtOpen ? null : heldRows).forEach((r) => {
+      const key = dataKey(r.url, r.pointer);
+      askedRows.current.add(key);
+      api
+        .testDataUrl(r.url, r.pointer)
+        .then(({ status, value }) => {
+          if (status === "ok" && typeof value === "number") setRowValues((prev) => ({ ...prev, [key]: value }));
+        })
+        .catch(() => {});
+    });
+  }, [rowSet, allowed]);
+
+  // A filter changed with the list scrolled past its top: show the list from its first group again
+  useEffect(() => {
+    const box = browserBox.current;
+    const body = box?.closest(".modal-body");
+    if (box && body && box.getBoundingClientRect().top < body.getBoundingClientRect().top) {
+      box.scrollIntoView({ block: "start" });
+    }
+  }, [query, device, kind, showAll]);
 
   const items = probe?.items ?? [];
   const allGroups = useMemo(() => groupItems(probe?.items ?? [], source?.devices ?? []), [probe, source]);
@@ -246,6 +269,18 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
     setPickerHost(anchor.current?.closest<HTMLElement>(".modal-card") ?? null);
   };
 
+  // Back (the picks made since it opened go) or done; focus returns to the button that opened it
+  const closePicker = (keep: boolean) => {
+    if (!keep) setRows(rowsBeforePicker);
+    setPickerHost(null);
+    requestAnimationFrame(() => expandButton.current?.focus());
+  };
+
+  // The picker covers the editor: focus moves into it, to the search box
+  useEffect(() => {
+    if (pickerHost) pickerBox.current?.querySelector<HTMLInputElement>(".data-picker-search input")?.focus();
+  }, [pickerHost]);
+
   const saveLogin = (username: string, password: string) => {
     if (port === null) return;
     // Basic auth cannot carry a colon in the user name
@@ -266,106 +301,157 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
 
   const manualValid = isLoopbackUrl(manualUrl) && isPointer(manualPointer);
 
-  const { shown, idle } = filterGroups(
-    allGroups,
-    { query, device, type: kind, showAll },
-    (item) => pickedIndex(item) >= 0
-  );
+  // Only the order of the rows array changes. An open color popover belongs to a row position,
+  // so it is closed first.
+  const moveRow = (from: number, to: number) => {
+    rowList.current?.querySelectorAll<HTMLElement>(".color-popover:popover-open").forEach((p) => p.hidePopover());
+    setRows(moveItem(rows, from, to));
+  };
 
-  const picker = (
-    <div className="data-picker" role="dialog" aria-label={t("data.sensors")}>
+  // Up and down buttons; focus follows the moved row, onto its other button at either end
+  const stepRow = (i: number, step: -1 | 1) => {
+    moveRow(i, i + step);
+    requestAnimationFrame(() => {
+      const row = rowList.current?.children[i + step];
+      const same = row?.querySelector<HTMLButtonElement>(`[data-move="${step < 0 ? "up" : "down"}"]`);
+      const other = row?.querySelector<HTMLButtonElement>(`[data-move="${step < 0 ? "down" : "up"}"]`);
+      (same && !same.disabled ? same : other)?.focus();
+    });
+  };
+
+  // Where a dragged row lands: before the first other row whose middle is below the pointer, from
+  // the layout (offsetTop ignores the dragged row's translate)
+  const dropIndex = (from: number, clientY: number) => {
+    const list = rowList.current;
+    if (!list) return from;
+    const y = clientY - list.getBoundingClientRect().top;
+    const els = Array.from(list.children) as HTMLElement[];
+    const before = els.findIndex((el, i) => i !== from && el.offsetTop + el.offsetHeight / 2 > y);
+    const slot = before === -1 ? els.length : before;
+    return slot > from ? slot - 1 : slot;
+  };
+
+  // Device tabs, filters and the list: on the data tab, or over the whole editor card for a long
+  // list. Filtered only where it shows, not on every input of the other tabs.
+  const renderBrowser = () => {
+    const { shown, idle } = filterGroups(
+      allGroups,
+      { query, device, type: kind, showAll },
+      (item) => pickedIndex(item) >= 0
+    );
+    const perDevice = pickedPerDevice(allGroups, (item) => pickedIndex(item) >= 0);
+    return (
+      <>
+        <div className="data-browser-head">
+        {deviceKeys.length > 1 && (
+          <div className="data-device-tabs" role="tablist">
+            {[null, ...deviceKeys].map((key) => (
+              <button
+                key={key ?? ""}
+                type="button"
+                role="tab"
+                aria-selected={device === key}
+                className={`data-device-tab ${device === key ? "data-device-tab-on" : ""}`}
+                onClick={() => setDevice(key)}
+              >
+                {textOr(`data.device.${key ?? "all"}`, key ?? "")}
+                {key !== null && (perDevice[key] ?? 0) > 0 && <span className="editor-tab-badge">{perDevice[key]}</span>}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="data-picker-filters">
+          <div className="data-picker-search">
+            <input
+              type="text"
+              placeholder={t("data.search")}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={keepEnter}
+            />
+            {kinds.length > 1 && (
+              <select value={kind ?? ""} onChange={(e) => setKind(e.target.value || null)}>
+                {[null, ...kinds].map((k) => (
+                  <option key={k ?? ""} value={k ?? ""}>
+                    {t("data.typeFilter", { type: k ? textOr(`data.type.${k}`, k) : t("data.type.all") })}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <label className="check-pill">
+            <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
+            {idle > 0 ? t("data.showAll", { n: idle }) : t("data.showAllNone")}
+          </label>
+        </div>
+        </div>
+        <div className="data-picker-list">
+          {shown.length === 0 && <div className="hint-text">{t("data.noSensors")}</div>}
+          {shown.map((g) => (
+            <div key={g.id} className="data-sensor-group">
+              <div className="data-sensor-group-name">{g.name}</div>
+              {g.items.map((item) => {
+                const checked = pickedIndex(item) >= 0;
+                return (
+                  <label key={item.id} className="data-sensor">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!checked && rows.length >= MAX_DATA_ROWS}
+                      onChange={() => toggleItem(item)}
+                    />
+                    <span className="data-sensor-label">{item.label}</span>
+                    <span className="data-sensor-meta">
+                      {[item.kind && textOr(`data.type.${item.kind}`, item.kind), item.display].filter(Boolean).join(" · ")}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </>
+    );
+  };
+  const renderPicker = () => (
+    <div
+      ref={pickerBox}
+      className="data-picker"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("data.sensors")}
+      // Esc goes back, as the back button does
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closePicker(false);
+        }
+      }}
+    >
       <div className="modal-header">
         <span>{t("data.pickerTitle", { n: rows.length, max: MAX_DATA_ROWS })}</span>
       </div>
-      {deviceKeys.length > 1 && (
-        <div className="data-device-tabs" role="tablist">
-          {[null, ...deviceKeys].map((key) => (
-            <button
-              key={key ?? ""}
-              type="button"
-              role="tab"
-              aria-selected={device === key}
-              className={`data-device-tab ${device === key ? "data-device-tab-on" : ""}`}
-              onClick={() => setDevice(key)}
-            >
-              {textOr(`data.device.${key ?? "all"}`, key ?? "")}
-            </button>
-          ))}
-        </div>
-      )}
-      <div className="data-picker-filters">
-        <div className="data-picker-search">
-          <input
-            type="text"
-            placeholder={t("data.search")}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={keepEnter}
-          />
-          {kinds.length > 1 && (
-            <select value={kind ?? ""} onChange={(e) => setKind(e.target.value || null)}>
-              {[null, ...kinds].map((k) => (
-                <option key={k ?? ""} value={k ?? ""}>
-                  {t("data.typeFilter", { type: k ? textOr(`data.type.${k}`, k) : t("data.type.all") })}
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
-        <label className="check-pill">
-          <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
-          {idle > 0 ? t("data.showAll", { n: idle }) : t("data.showAllNone")}
-        </label>
-      </div>
-      <div className="data-picker-list">
-        {shown.length === 0 && <div className="hint-text">{t("data.noSensors")}</div>}
-        {shown.map((g) => (
-          <div key={g.id} className="data-sensor-group">
-            <div className="data-sensor-group-name">{g.name}</div>
-            {g.items.map((item) => {
-              const checked = pickedIndex(item) >= 0;
-              return (
-                <label key={item.id} className="data-sensor">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={!checked && rows.length >= MAX_DATA_ROWS}
-                    onChange={() => toggleItem(item)}
-                  />
-                  <span className="data-sensor-label">{item.label}</span>
-                  <span className="data-sensor-meta">
-                    {[item.kind && textOr(`data.type.${item.kind}`, item.kind), item.display].filter(Boolean).join(" · ")}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        ))}
-      </div>
+      {renderBrowser()}
       <div className="modal-footer">
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => {
-            setRows(rowsBeforePicker);
-            setPickerHost(null);
-          }}
-        >
+        <button type="button" className="btn-secondary" onClick={() => closePicker(false)}>
           {t("data.pickerBack")}
         </button>
-        <button type="button" className="btn-primary" onClick={() => setPickerHost(null)}>
+        <button type="button" className="btn-primary" onClick={() => closePicker(true)}>
           {t("data.pickerDone")}
         </button>
       </div>
     </div>
   );
   const probeHint = probe ? HINT_KEYS[probe.status] : undefined;
+  // Unfolded when the check failed, or when no check runs on its own (an imported tile under review)
+  const setupShown = setupOpen ?? (probe ? probe.status !== "ok" : !allowedAtOpen);
 
   return (
     <>
       <span ref={anchor} hidden />
-      {pickerHost && createPortal(picker, pickerHost)}
-      {!allowedAtOpen && (
+      {pickerHost && createPortal(renderPicker(), pickerHost)}
+      {!allowedAtOpen && (tab === "data" || tab === "rows") && (
         <div className="data-confirm">
           <div className="data-confirm-title">
             <TriangleAlert size={14} color="#FBBF24" /> {t("data.confirmTitle")}
@@ -382,329 +468,453 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
         </div>
       )}
 
-      {source && (
-        <div className="data-source-box">
-          <div className="data-source-line">
-            <span className="data-source-key">{t("data.requires")}</span>
-            <span>{source.requires}</span>
-          </div>
-          <div className="data-source-line">
-            <span className="data-source-key">{t("data.download")}</span>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => api.executeAction({ type: "url", url: source.download }).catch(() => {})}
-            >
-              <ExternalLink size={13} /> {t("data.openDownload")}
-            </button>
-          </div>
-          <div className="data-source-key">{t("data.setup")}</div>
-          <ol className="data-steps">
-            {source.setup.map((key) => (
-              <li key={key}>{textOr(key, key)}</li>
-            ))}
-          </ol>
-          {source.warnings.length > 0 && (
-            <div className="data-warning">
-              <div className="data-source-key">
-                <TriangleAlert size={13} color="#FBBF24" /> {t("data.caution")}
-              </div>
-              {source.warnings.map((key) => (
-                <p key={key}>{textOr(key, key)}</p>
-              ))}
-            </div>
-          )}
-
-          <div className="field-row">
-            <label>{t("data.baseUrl")}</label>
-            <div className="inline-group">
-              <input
-                type="text"
-                value={base}
-                onChange={(e) => setBaseUrl(e.target.value.trim())}
-                onKeyDown={keepEnter}
-                spellCheck={false}
-              />
+      <div className="editor-section" hidden={tab !== "data"}>
+        {source && (
+          <div className="data-source-box">
+            <div className="data-conn-line">
+              {probe ? (
+                <StatusBadge status={probe.status} />
+              ) : (
+                <span className="data-status">{t(probing ? "data.status.pending" : "data.notChecked")}</span>
+              )}
+              <span className="data-conn-addr">{base}</span>
+              {savedLogin && <span className="hint-text">{t("data.authLine")}</span>}
               <button
                 type="button"
-                className="btn-secondary"
-                disabled={probing || !allowed || !isLoopbackUrl(base)}
-                onClick={() => runProbe(source, base)}
+                className="btn-secondary data-conn-toggle"
+                aria-expanded={setupShown}
+                onClick={() => setSetupOpen(!setupShown)}
               >
-                <RefreshCw size={13} /> {t(probing ? "data.checking" : "data.check")}
+                {t("data.connSetup")} {setupShown ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               </button>
             </div>
-            {probe && (
-              <div className="data-probe">
-                <StatusBadge status={probe.status} />
-                {probeHint && <span className="hint-text">{t(probeHint)}</span>}
-                {probe.status === "auth" && source.auth === "basic" && !authOpen && (
-                  <button type="button" className="btn-secondary" onClick={() => setAuthOpen(true)}>
-                    {t("data.authOpen")}
-                  </button>
-                )}
-                {probe.message && probe.status !== "ok" && <span className="hint-text">({probe.message})</span>}
-              </div>
-            )}
-          </div>
 
-          {firewallPort !== null && (
-            <div className="field-row">
-              <label>{t("data.firewall")}</label>
-              {firewall && (
-                <div className="data-probe">
-                  <span className={`hint-text ${firewall.ruleExists && !firewall.blocked ? "data-fw-off" : ""}`}>
-                    {t(
-                      firewall.blocked ? "data.fw.blocked" : firewall.ruleExists ? "data.fw.ruleOff" : "data.fw.none",
-                      { port: firewall.port }
-                    )}
-                  </span>
-                  {!firewall.firewallOn && <span className="hint-text data-fw-off">{t("data.fw.off")}</span>}
+            {setupShown && (
+              <>
+                <div className="data-source-line">
+                  <span className="data-source-key">{t("data.requires")}</span>
+                  <span>{source.requires}</span>
                 </div>
-              )}
-              {firewall && (
-                <div className="inline-group">
+                <div className="data-source-line">
+                  <span className="data-source-key">{t("data.download")}</span>
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={firewallBusy}
-                    onClick={() => setBlocked(firewall.port, !firewall.ruleExists)}
+                    onClick={() => api.executeAction({ type: "url", url: source.download }).catch(() => {})}
                   >
-                    {firewall.ruleExists ? <ShieldOff size={13} /> : <ShieldBan size={13} />}{" "}
-                    {t(firewallBusy ? "data.fw.waiting" : firewall.ruleExists ? "data.fw.unblock" : "data.fw.block")}
+                    <ExternalLink size={13} /> {t("data.openDownload")}
                   </button>
-                  <span className="hint-text">{t("data.fw.uac")}</span>
                 </div>
-              )}
-              {firewallError && <div className="hint-text data-error">{firewallError}</div>}
-            </div>
-          )}
+                <div className="data-source-key">{t("data.setup")}</div>
+                <ol className="data-steps">
+                  {source.setup.map((key) => (
+                    <li key={key}>{textOr(key, key)}</li>
+                  ))}
+                </ol>
+                {source.warnings.length > 0 && (
+                  <div className="data-warning">
+                    <div className="data-source-key">
+                      <TriangleAlert size={13} color="#FBBF24" /> {t("data.caution")}
+                    </div>
+                    {source.warnings.map((key) => (
+                      <p key={key}>{textOr(key, key)}</p>
+                    ))}
+                  </div>
+                )}
 
-          {source.auth === "basic" && (
-            <button
-              type="button"
-              className="data-fold"
-              aria-expanded={authOpen}
-              onClick={() => setAuthOpen(!authOpen)}
-            >
-              {authOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} {t("data.authFold")}
-              {savedLogin && <span className="hint-text">({t("data.authFoldSaved")})</span>}
-            </button>
-          )}
-          {source.auth === "basic" && authOpen && (
-            <div className="field-row">
-              <label>{t("data.auth")}</label>
-              {source.id === "lhm" && <div className="hint-text">{t("source.lhm.authNote")}</div>}
-              <div className="data-auth">
-                <input
-                  type="text"
-                  placeholder={t("data.username")}
-                  value={user}
-                  autoComplete="off"
-                  onChange={(e) => setUser(e.target.value)}
-                  onKeyDown={keepEnter}
-                />
-                <input
-                  type="password"
-                  placeholder={t("data.password")}
-                  value={pass}
-                  autoComplete="new-password"
-                  onChange={(e) => setPass(e.target.value)}
-                  onKeyDown={keepEnter}
-                />
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={port === null || (!user && !pass)}
-                  onClick={() => saveLogin(user, pass)}
-                >
-                  {t("data.authSave")}
-                </button>
-              </div>
-              <div className="inline-group">
-                <span className="hint-text">
-                  {savedLogin ? t("data.authSaved", { user: savedLogin.username }) : t("data.authNone")}
-                </span>
-                {savedLogin && (
-                  <button type="button" className="btn-secondary" onClick={() => saveLogin("", "")}>
-                    {t("data.authClear")}
+                <div className="field-row">
+                  <label>{t("data.baseUrl")}</label>
+                  <div className="inline-group">
+                    <input
+                      type="text"
+                      value={base}
+                      onChange={(e) => setBaseUrl(e.target.value.trim())}
+                      onKeyDown={keepEnter}
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={probing || !allowed || !isLoopbackUrl(base)}
+                      onClick={() => runProbe(source, base)}
+                    >
+                      <RefreshCw size={13} /> {t(probing ? "data.checking" : "data.check")}
+                    </button>
+                  </div>
+                  {probe && (probeHint || probe.message || probe.status === "auth") && (
+                    <div className="data-probe">
+                      {probeHint && <span className="hint-text">{t(probeHint)}</span>}
+                      {probe.status === "auth" && source.auth === "basic" && !authOpen && (
+                        <button type="button" className="btn-secondary" onClick={() => setAuthOpen(true)}>
+                          {t("data.authOpen")}
+                        </button>
+                      )}
+                      {probe.message && probe.status !== "ok" && <span className="hint-text">({probe.message})</span>}
+                    </div>
+                  )}
+                </div>
+
+                {firewallPort !== null && (
+                  <div className="field-row">
+                    <label>{t("data.firewall")}</label>
+                    {firewall && (
+                      <div className="data-probe">
+                        <span className={`hint-text ${firewall.ruleExists && !firewall.blocked ? "data-fw-off" : ""}`}>
+                          {t(
+                            firewall.blocked ? "data.fw.blocked" : firewall.ruleExists ? "data.fw.ruleOff" : "data.fw.none",
+                            { port: firewall.port }
+                          )}
+                        </span>
+                        {!firewall.firewallOn && <span className="hint-text data-fw-off">{t("data.fw.off")}</span>}
+                      </div>
+                    )}
+                    {firewall && (
+                      <div className="inline-group">
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={firewallBusy}
+                          onClick={() => setBlocked(firewall.port, !firewall.ruleExists)}
+                        >
+                          {firewall.ruleExists ? <ShieldOff size={13} /> : <ShieldBan size={13} />}{" "}
+                          {t(firewallBusy ? "data.fw.waiting" : firewall.ruleExists ? "data.fw.unblock" : "data.fw.block")}
+                        </button>
+                        <span className="hint-text">{t("data.fw.uac")}</span>
+                      </div>
+                    )}
+                    {firewallError && <div className="hint-text data-error">{firewallError}</div>}
+                  </div>
+                )}
+
+                {source.auth === "basic" && (
+                  <button
+                    type="button"
+                    className="data-fold"
+                    aria-expanded={authOpen}
+                    onClick={() => setAuthOpen(!authOpen)}
+                  >
+                    {authOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} {t("data.authFold")}
+                    {savedLogin && <span className="hint-text">({t("data.authFoldSaved")})</span>}
                   </button>
                 )}
+                {source.auth === "basic" && authOpen && (
+                  <div className="field-row">
+                    <label>{t("data.auth")}</label>
+                    {source.id === "lhm" && <div className="hint-text">{t("source.lhm.authNote")}</div>}
+                    <div className="data-auth">
+                      <input
+                        type="text"
+                        placeholder={t("data.username")}
+                        value={user}
+                        autoComplete="off"
+                        onChange={(e) => setUser(e.target.value)}
+                        onKeyDown={keepEnter}
+                      />
+                      <input
+                        type="password"
+                        placeholder={t("data.password")}
+                        value={pass}
+                        autoComplete="new-password"
+                        onChange={(e) => setPass(e.target.value)}
+                        onKeyDown={keepEnter}
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={port === null || (!user && !pass)}
+                        onClick={() => saveLogin(user, pass)}
+                      >
+                        {t("data.authSave")}
+                      </button>
+                    </div>
+                    <div className="inline-group">
+                      <span className="hint-text">
+                        {savedLogin ? t("data.authSaved", { user: savedLogin.username }) : t("data.authNone")}
+                      </span>
+                      {savedLogin && (
+                        <button type="button" className="btn-secondary" onClick={() => saveLogin("", "")}>
+                          {t("data.authClear")}
+                        </button>
+                      )}
+                    </div>
+                    {authError && <div className="hint-text data-error">{authError}</div>}
+                  </div>
+                )}
+              </>
+            )}
+
+            {probe?.status === "ok" && (
+              <div className="field-row">
+                <div className="data-rows-head">
+                  <label>{t("data.pickerTitle", { n: rows.length, max: MAX_DATA_ROWS })}</label>
+                  <button ref={expandButton} type="button" className="btn-secondary data-open-picker" onClick={openPicker}>
+                    <Maximize2 size={13} /> {t("data.expandPicker")}
+                  </button>
+                </div>
+                {/* Rendered on its own tab only: a long list need not follow every keystroke elsewhere */}
+                {tab === "data" && !pickerHost && (
+                  <div ref={browserBox} className="data-sensor-browser">
+                    {renderBrowser()}
+                  </div>
+                )}
+                <span className="hint-text">{t("data.pickedHint", { n: rows.length, max: MAX_DATA_ROWS })}</span>
               </div>
-              {authError && <div className="hint-text data-error">{authError}</div>}
-            </div>
-          )}
-
-          {probe?.status === "ok" && (
-            <div className="field-row">
-              <label>{t("data.sensors")}</label>
-              <button type="button" className="btn-secondary data-open-picker" onClick={openPicker}>
-                <ListChecks size={14} /> {t("data.openPicker")}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {mode === MANUAL_SOURCE && (
-        <div className="data-source-box">
-          <div className="two-col">
-            <div>
-              <label>{t("data.url")}</label>
-              <input
-                type="text"
-                value={manualUrl}
-                spellCheck={false}
-                onChange={(e) => setManualUrl(e.target.value.trim())}
-                onKeyDown={keepEnter}
-              />
-            </div>
-            <div>
-              <label>{t("data.pointer")}</label>
-              <input
-                type="text"
-                value={manualPointer}
-                spellCheck={false}
-                onChange={(e) => setManualPointer(e.target.value)}
-                onKeyDown={keepEnter}
-              />
-            </div>
-          </div>
-          <div className="inline-group">
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={!manualValid}
-              onClick={() => {
-                const seq = ++previewSeq.current;
-                setPreview(null);
-                api
-                  .testDataUrl(manualUrl, manualPointer)
-                  .then((v) => seq === previewSeq.current && setPreview(v))
-                  .catch(() => {});
-              }}
-            >
-              <RefreshCw size={13} /> {t("data.preview")}
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={!manualValid || rows.length >= MAX_DATA_ROWS}
-              onClick={() => setRows([...rows, { label: "VAL", url: manualUrl, pointer: manualPointer }])}
-            >
-              <Plus size={13} /> {t("data.addRow")}
-            </button>
-            {preview && (
-              <span className="data-probe">
-                <StatusBadge status={preview.status} />
-                <span className="hint-text">
-                  {formatDataValue(preview, { label: "", url: manualUrl, pointer: manualPointer }, language)}
-                  {preview.message ? ` (${preview.message})` : ""}
-                </span>
-              </span>
             )}
           </div>
-          {!manualValid && manualUrl.length > "http://127.0.0.1:".length && (
-            <div className="hint-text data-error">{t("data.urlInvalid")}</div>
-          )}
-          <div className="hint-text">{t("data.manualHint")}</div>
-        </div>
-      )}
-
-      <div className="field-row">
-        <div className="data-rows-head">
-          <label>{t("data.rows", { n: rows.length, max: MAX_DATA_ROWS })}</label>
-          {rows.length > 0 && (
-            <label className="check-pill data-advanced">
-              <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} />
-              {t("data.advanced")}
-            </label>
-          )}
-        </div>
-        {rows.length === 0 && <div className="hint-text">{t("data.noRows")}</div>}
-        {rows.length > 0 && (
-          <div className="data-row-fields data-row-head">
-            <span>{t("data.rowLabel")}</span>
-            <span>{t("data.unit")}</span>
-            <span>{t("data.decimals")}</span>
-            {/* Under the delete button */}
-            <span className="data-row-head-spacer" />
-          </div>
         )}
-        {rows.map((row, i) => {
-          const patch = (p: Partial<DataRow>) => setRows(rows.map((r, j) => (j === i ? { ...r, ...p } : r)));
-          const valid = isLoopbackUrl(row.url) && isPointer(row.pointer);
-          const sample = rowValues[dataKey(row.url, row.pointer)] ?? SAMPLE_VALUE;
-          return (
-            <div key={i} className="data-row-edit">
-              <div className="data-row-fields">
+
+        {mode === MANUAL_SOURCE && (
+          <div className="data-source-box">
+            <div className="two-col">
+              <div>
+                <label>{t("data.url")}</label>
                 <input
                   type="text"
-                  value={row.label}
-                  maxLength={8}
-                  placeholder={t("data.rowLabel")}
-                  onChange={(e) => patch({ label: e.target.value })}
+                  value={manualUrl}
+                  spellCheck={false}
+                  onChange={(e) => setManualUrl(e.target.value.trim())}
+                  onKeyDown={keepEnter}
                 />
+              </div>
+              <div>
+                <label>{t("data.pointer")}</label>
                 <input
                   type="text"
-                  value={row.unit ?? ""}
-                  maxLength={8}
-                  placeholder={t("data.unit")}
-                  onChange={(e) => patch({ unit: e.target.value || undefined })}
-                />
-                <select
-                  value={row.decimals ?? ""}
-                  title={t("data.decimals")}
-                  onChange={(e) => patch({ decimals: e.target.value === "" ? undefined : Number(e.target.value) })}
-                >
-                  <option value="">{t("data.decimalsAuto")}</option>
-                  {DIGITS.map((d) => (
-                    <option key={d} value={d}>
-                      {sample.toLocaleString(language, { minimumFractionDigits: d, maximumFractionDigits: d })}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title={t("data.removeRow")}
-                  onClick={() => setRows(rows.filter((_, j) => j !== i))}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-              <div className="data-row-colors">
-                <span className="data-row-colors-key">{t("data.rowColor")}</span>
-                <ColorPicker
-                  small
-                  value={row.color}
-                  defaultSwatch={{ color: textColor, title: t("data.rowColorDefault") }}
-                  onChange={(c) => patch({ color: c ?? undefined })}
+                  value={manualPointer}
+                  spellCheck={false}
+                  onChange={(e) => setManualPointer(e.target.value)}
+                  onKeyDown={keepEnter}
                 />
               </div>
-              {/* A row that no longer passes the address check always shows why */}
-              {(advanced || !valid) && (
-                <code className={`data-url ${valid ? "" : "data-error"}`}>
-                  {row.url} {row.pointer}
-                </code>
+            </div>
+            <div className="inline-group">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={!manualValid}
+                onClick={() => {
+                  const seq = ++previewSeq.current;
+                  setPreview(null);
+                  api
+                    .testDataUrl(manualUrl, manualPointer)
+                    .then((v) => seq === previewSeq.current && setPreview(v))
+                    .catch(() => {});
+                }}
+              >
+                <RefreshCw size={13} /> {t("data.preview")}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={!manualValid || rows.length >= MAX_DATA_ROWS}
+                onClick={() => setRows([...rows, { label: "VAL", url: manualUrl, pointer: manualPointer }])}
+              >
+                <Plus size={13} /> {t("data.addRow")}
+              </button>
+              {preview && (
+                <span className="data-probe">
+                  <StatusBadge status={preview.status} />
+                  <span className="hint-text">
+                    {formatDataValue(preview, { label: "", url: manualUrl, pointer: manualPointer }, language)}
+                    {preview.message ? ` (${preview.message})` : ""}
+                  </span>
+                </span>
               )}
             </div>
-          );
-        })}
+            {!manualValid && manualUrl.length > "http://127.0.0.1:".length && (
+              <div className="hint-text data-error">{t("data.urlInvalid")}</div>
+            )}
+            <div className="hint-text">{t("data.manualHint")}</div>
+            <div className="hint-text">{t("data.pickedHint", { n: rows.length, max: MAX_DATA_ROWS })}</div>
+          </div>
+        )}
       </div>
 
-      <div className="field-row">
-        <label>{t("data.interval")}</label>
-        <select
-          value={action.intervalMs ?? DEFAULT_DATA_INTERVAL}
-          onChange={(e) => update({ intervalMs: Number(e.target.value) })}
-        >
-          {DATA_INTERVALS.map((ms) => (
-            <option key={ms} value={ms}>
-              {t("data.seconds", { n: (ms / 1000).toLocaleString(language) })}
-            </option>
-          ))}
-        </select>
+      <div className="editor-section" hidden={tab !== "rows"}>
+        <div className="field-row">
+          <div className="data-rows-head">
+            <label>{t("data.rows", { n: rows.length, max: MAX_DATA_ROWS })}</label>
+            {rows.length > 0 && (
+              <label className="check-pill data-advanced">
+                <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} />
+                {t("data.advanced")}
+              </label>
+            )}
+          </div>
+          {rows.length === 0 && <div className="hint-text">{t("data.noRows")}</div>}
+          {rows.length > 0 && (
+            <div className="data-row-fields data-row-head">
+              <span />
+              <span>{t("data.rowLabel")}</span>
+              <span>{t("data.unit")}</span>
+              <span className="data-row-head-rest">{t("data.rowColor")}</span>
+            </div>
+          )}
+          <div ref={rowList} className={`data-row-list ${drag ? "data-row-list-dragging" : ""}`}>
+            {rows.map((row, i) => {
+              const patch = (p: Partial<DataRow>) => setRows(rows.map((r, j) => (j === i ? { ...r, ...p } : r)));
+              const valid = isLoopbackUrl(row.url) && isPointer(row.pointer);
+              const sample = rowValues[dataKey(row.url, row.pointer)] ?? SAMPLE_VALUE;
+              const lifted = drag?.from === i;
+              // The drop line sits on the side of the target row the dragged row would take
+              const drop =
+                drag && drag.to !== drag.from && drag.to === i ? (drag.to < drag.from ? "before" : "after") : null;
+              return (
+                <div
+                  key={i}
+                  className={`data-row-edit ${lifted ? "data-row-lifted" : ""} ${drop ? `data-row-drop-${drop}` : ""}`}
+                  style={lifted ? { translate: `0 ${drag.dy}px` } : undefined}
+                >
+                  <div className="data-row-fields">
+                    <button
+                      type="button"
+                      className="data-row-grip"
+                      title={t("data.dragRow")}
+                      aria-label={t("data.dragRow")}
+                      disabled={rows.length < 2}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0 || drag) return;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        setDrag({ from: i, to: i, dy: 0, startY: e.clientY, pointerId: e.pointerId });
+                      }}
+                      onPointerMove={(e) => {
+                        if (drag?.pointerId !== e.pointerId) return;
+                        setDrag({ ...drag, dy: e.clientY - drag.startY, to: dropIndex(drag.from, e.clientY) });
+                      }}
+                      onPointerUp={(e) => {
+                        if (drag?.pointerId !== e.pointerId) return;
+                        if (drag.to !== drag.from) moveRow(drag.from, drag.to);
+                        setDrag(null);
+                      }}
+                      onPointerCancel={() => setDrag(null)}
+                      onLostPointerCapture={() => setDrag(null)}
+                      aria-keyshortcuts="ArrowUp ArrowDown"
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape" && drag) {
+                          e.preventDefault();
+                          setDrag(null);
+                        }
+                        // Up and down arrows move the row a place, the focus staying on its handle
+                        const step = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0;
+                        if (step !== 0 && !drag && i + step >= 0 && i + step < rows.length) {
+                          e.preventDefault();
+                          moveRow(i, i + step);
+                          requestAnimationFrame(() =>
+                            rowList.current?.children[i + step]?.querySelector<HTMLButtonElement>(".data-row-grip")?.focus()
+                          );
+                        }
+                      }}
+                    >
+                      <GripVertical size={14} />
+                    </button>
+                    <input
+                      type="text"
+                      value={row.label}
+                      maxLength={8}
+                      placeholder={t("data.rowLabel")}
+                      onChange={(e) => patch({ label: e.target.value })}
+                      onKeyDown={keepEnter}
+                    />
+                    <input
+                      type="text"
+                      value={row.unit ?? ""}
+                      maxLength={8}
+                      placeholder={t("data.unit")}
+                      onChange={(e) => patch({ unit: e.target.value || undefined })}
+                      onKeyDown={keepEnter}
+                    />
+                    <ColorPopover
+                      title={t("data.rowColor")}
+                      note={t("data.rowColorNote")}
+                      value={row.color}
+                      defaultSwatch={{ color: textColor, title: t("data.rowColorDefault") }}
+                      onChange={(c) => patch({ color: c ?? undefined })}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      data-move="up"
+                      title={t("data.moveUp")}
+                      aria-label={t("data.moveUp")}
+                      disabled={i === 0}
+                      onClick={() => stepRow(i, -1)}
+                    >
+                      <ChevronUp size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      data-move="down"
+                      title={t("data.moveDown")}
+                      aria-label={t("data.moveDown")}
+                      disabled={i === rows.length - 1}
+                      onClick={() => stepRow(i, 1)}
+                    >
+                      <ChevronDown size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={t("data.removeRow")}
+                      onClick={() => setRows(rows.filter((_, j) => j !== i))}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                  {/* Digits as value chips: each shows the row's current number (or a sample) at that many digits */}
+                  <div className="data-row-colors">
+                    <span className="data-row-colors-key">{t("data.decimals")}</span>
+                    <div className="digit-chips" role="radiogroup" aria-label={t("data.decimals")}>
+                      {/* A file may hold up to 20 digits; such a value keeps a chip of its own */}
+                      {[...DIGITS, ...(row.decimals !== undefined && !DIGITS.includes(row.decimals) ? [row.decimals] : []), undefined].map((d) => (
+                        <button
+                          key={d ?? "auto"}
+                          type="button"
+                          role="radio"
+                          aria-checked={row.decimals === d}
+                          className={`digit-chip ${row.decimals === d ? "digit-chip-on" : ""}`}
+                          onClick={() => patch({ decimals: d })}
+                        >
+                          {d === undefined
+                            ? t("data.decimalsAuto")
+                            : sample.toLocaleString(language, { minimumFractionDigits: d, maximumFractionDigits: d })}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {/* A row that no longer passes the address check always shows why */}
+                  {(advanced || !valid) && (
+                    <code className={`data-url ${valid ? "" : "data-error"}`}>
+                      {row.url} {row.pointer}
+                    </code>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {rows.length > 1 && <div className="hint-text">{t("data.rowsOrderHint")}</div>}
+        </div>
+
+        <div className="field-row">
+          <label>{t("data.interval")}</label>
+          <div className="digit-chips" role="radiogroup" aria-label={t("data.interval")}>
+            {DATA_INTERVALS.map((ms) => {
+              const on = (action.intervalMs ?? DEFAULT_DATA_INTERVAL) === ms;
+              return (
+                <button
+                  key={ms}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={`digit-chip ${on ? "digit-chip-on" : ""}`}
+                  onClick={() => update({ intervalMs: ms })}
+                >
+                  {t("data.seconds", { n: (ms / 1000).toLocaleString(language) })}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </>
   );

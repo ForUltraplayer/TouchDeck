@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  FolderOpen,
   Lock,
   Minus,
   Package,
@@ -15,8 +16,31 @@ import {
   Trash2,
   Unlock,
 } from "lucide-react";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { api, assetUrl, hexToRgba, stockKey } from "./api";
 import { collectDataTargets, dataKey, type DataValueState } from "./dataTile";
+import {
+  allTiles,
+  cloneWithNewIds,
+  countInside,
+  firstFreeSlot,
+  folderNames,
+  fitsAtDepth,
+  isFolder,
+  pathInto,
+  placeTile,
+  slotsAt,
+  slotsAtPath,
+  takeFromVault,
+  transferTargets,
+  transferTile,
+  updateSlotsAt,
+  validPath,
+  withoutKey,
+  type Location,
+  type NamedLocation,
+  type VaultRef,
+} from "./deckFolder";
 import { ButtonDock } from "./components/ButtonDock";
 import { ButtonEditorModal } from "./components/ButtonEditorModal";
 import { ButtonTile } from "./components/ButtonTile";
@@ -42,6 +66,14 @@ const FOOTER_H = 38;
 const PAD_X = 14;
 const PAD_Y = 10;
 const DOCK_W = 256;
+// Tile size in the editor's preview strip
+const PREVIEW_CELL = 96;
+const noop = () => {};
+
+// Eight random characters: copying a big folder makes many ids in the same millisecond
+const newTileId = () => `btn-${Date.now()}-${Math.random().toString(36).slice(2, 10).padEnd(8, "0")}`;
+
+const noFreeSlotKey = (path: readonly string[]) => (path.length > 0 ? "toast.noFreeSlotFolder" : "toast.noFreeSlot");
 
 function formatClock(language: Language): { time: string; date: string } {
   const now = new Date();
@@ -62,7 +94,14 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   // Long-lived callbacks read the translator from a ref so a language change never re-creates them
   const tRef = useRef(t);
   tRef.current = t;
-  const [pageIndex, setPageIndex] = useState(0);
+  const [pageIndex, setPageIndexState] = useState(0);
+  // Slot keys from the page grid down to the open tile folder; empty on the page grid itself
+  const [folderPath, setFolderPath] = useState<string[]>([]);
+  // Every page switch (swipe, tab, page tile, settings) starts at that page's grid
+  const setPageIndex = useCallback((next: number | ((cur: number) => number)) => {
+    setPageIndexState(next);
+    setFolderPath([]);
+  }, []);
   const [editMode, setEditMode] = useState(false);
   const [dockOpen, setDockOpen] = useState(false);
   const [editingSlot, setEditingSlot] = useState<number | null>(null);
@@ -70,6 +109,8 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dropHoverSlot, setDropHoverSlot] = useState<number | null>(null);
   const [vaultHover, setVaultHover] = useState(false);
+  // Footer back button or path crumb under a dragged tile: the folder level it would move to
+  const [crumbHover, setCrumbHover] = useState<number | null>(null);
   const [swipeOffset, setSwipeOffset] = useState(0);
   const [dragSwap, setDragSwap] = useState<{
     fromSlot: number | null;
@@ -116,7 +157,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   } | null>(null);
   const dockDragPendingRef = useRef<{
     item: ButtonItem;
-    removeVaultId: string | null;
+    from: VaultRef | null;
     startX: number;
     startY: number;
     active: boolean;
@@ -126,6 +167,21 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   configRef.current = config;
   const pageIndexRef = useRef(pageIndex);
   pageIndexRef.current = pageIndex;
+  const currentPage = config?.pages[pageIndex] ?? config?.pages[0];
+  // The open folder can vanish under the path (deleted, moved, an import, a page delete): fall
+  // back to the deepest folder that still exists
+  const viewPath = useMemo(
+    () => (currentPage ? validPath(currentPage.slots, folderPath) : []),
+    [currentPage, folderPath]
+  );
+  const viewKey = viewPath.join("/");
+  const viewSlots = (currentPage && slotsAtPath(currentPage.slots, viewPath)) || currentPage?.slots || {};
+  const folderPathRef = useRef(viewPath);
+  folderPathRef.current = viewPath;
+  const viewLoc = (): Location => ({ pageIndex: pageIndexRef.current, path: folderPathRef.current });
+  useEffect(() => {
+    if (viewPath.length !== folderPath.length) setFolderPath(viewPath);
+  }, [viewPath, folderPath]);
 
   const showToast = useCallback((msg: string, durationMs = 2400) => {
     setToast(msg);
@@ -191,6 +247,8 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const reloadConfig = useCallback(async () => {
     const loaded = await api.getConfig();
     setLoadError(null);
+    // After an import or restore the same slot keys may lead to other folders: start at the page grid
+    setFolderPath([]);
     syncHomeFromConfig(loaded);
     setConfig(loaded);
     api
@@ -266,7 +324,8 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       if (!cur) return;
       const page = cur.pages[pageIndexRef.current] ?? cur.pages[0];
       if (!page) return;
-      const items = Object.values(page.slots);
+      // Only the open grid: tiles in closed folders and other pages are not polled
+      const items = Object.values(slotsAtPath(page.slots, folderPathRef.current) ?? page.slots);
 
       const procs: string[] = [];
       const stockTargets = new Map<string, { market: string; symbol: string }>();
@@ -422,7 +481,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [pageIndex, config?.pages, language]);
+  }, [pageIndex, viewKey, config?.pages, language]);
 
   // Selects language-specific glyph fallbacks for CJK text
   useEffect(() => {
@@ -460,13 +519,10 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
     if (!config) return;
     const rels = new Set<string>();
     if (config.theme.backgroundImage) rels.add(config.theme.backgroundImage);
-    for (const p of config.pages) {
-      for (const b of Object.values(p.slots)) {
-        if (b.iconPath) rels.add(b.iconPath);
-      }
-    }
-    for (const v of config.vault ?? []) {
-      if (v.iconPath) rels.add(v.iconPath);
+    // Tiles inside folders too, at every level, in pages and in the vault
+    const vaultTiles = allTiles(Object.fromEntries((config.vault ?? []).map((v, i) => [String(i), v])));
+    for (const b of [...config.pages.flatMap((p) => allTiles(p.slots)), ...vaultTiles]) {
+      if (b.iconPath) rels.add(b.iconPath);
     }
     // Each path is requested once, so a failed resolve is never retried in a loop
     const missing = Array.from(rels).filter((r) => !requestedAssetsRef.current.has(r));
@@ -504,6 +560,19 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       if (cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom) {
         const idx = Number(el.dataset.slotIndex);
         if (!Number.isNaN(idx)) return idx;
+      }
+    }
+    return null;
+  }, []);
+
+  // Folder level of the footer back button or path crumb under a point (data-crumb-level)
+  const findCrumbAt = useCallback((cx: number, cy: number): number | null => {
+    const els = document.querySelectorAll<HTMLElement>("[data-crumb-level]");
+    for (const el of els) {
+      const rect = el.getBoundingClientRect();
+      if (cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom) {
+        const level = Number(el.dataset.crumbLevel);
+        if (!Number.isNaN(level)) return level;
       }
     }
     return null;
@@ -548,7 +617,8 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           return;
         }
 
-        const dropPageIdx = pageIndexRef.current;
+        // Dropped files land in the grid that was open at the drop, page or folder
+        const dropLoc = viewLoc();
         let targetSlot = findSlotAtPhysicalPos(payload.position.x, payload.position.y);
         const addedEntries: Array<{ slot: number | null; item: ButtonItem }> = [];
         const iconUpdates: Array<{ slot: number; iconPath: string }> = [];
@@ -558,16 +628,13 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           try {
             const resolved = await api.inspectDrop(droppedPath);
             const curAfter = configRef.current;
-            const curPageAfter = curAfter?.pages[dropPageIdx];
+            const slotsAfter = curAfter ? slotsAt(curAfter.pages, dropLoc) : null;
             if (resolved.kind === "image") {
-              if (targetSlot !== null && curPageAfter?.slots[String(targetSlot)]) {
+              const target = targetSlot !== null ? slotsAfter?.[String(targetSlot)] : undefined;
+              if (targetSlot !== null && target) {
                 const rel = await api.importImage(droppedPath, "icon");
                 iconUpdates.push({ slot: targetSlot, iconPath: rel });
-                showToast(
-                  tRef.current("toast.iconChanged", {
-                    label: curPageAfter.slots[String(targetSlot)].label,
-                  })
-                );
+                showToast(tRef.current("toast.iconChanged", { label: target.label }));
               } else if (!bgRel) {
                 bgRel = await api.importImage(droppedPath, "bg");
                 showToast(tRef.current("toast.bgApplied"));
@@ -576,7 +643,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             }
 
             const newBtn: ButtonItem = {
-              id: `btn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: newTileId(),
               label: resolved.label,
               showLabel: true,
               fontSize: 13,
@@ -622,13 +689,13 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             }
           : cur.theme;
 
-        const curPage = cur.pages[dropPageIdx];
-        if (!curPage || (iconUpdates.length === 0 && addedEntries.length === 0)) {
+        const dropSlots = slotsAt(cur.pages, dropLoc);
+        if (!dropSlots || (iconUpdates.length === 0 && addedEntries.length === 0)) {
           if (bgRel) persistConfig({ ...cur, theme: nextTheme });
           return;
         }
         const totalSlots = cur.grid.columns * cur.grid.rows;
-        const nextSlots = { ...curPage.slots };
+        const nextSlots = { ...dropSlots };
         let nextVault = cur.vault ?? [];
 
         for (const upd of iconUpdates) {
@@ -650,7 +717,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             }
           }
           if (slotToUse === null) {
-            showToast(tRef.current("toast.noFreeSlot"));
+            showToast(tRef.current(noFreeSlotKey(dropLoc.path)));
             break;
           }
           // A drop onto an occupied tile moves the old button to the vault
@@ -667,9 +734,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           nextSlots[String(slotToUse)] = entry.item;
         }
 
-        const nextPages = cur.pages.map((p, idx) =>
-          idx === dropPageIdx ? { ...p, slots: nextSlots } : p
-        );
+        const nextPages = updateSlotsAt(cur.pages, dropLoc, () => nextSlots);
         persistConfig({ ...cur, theme: nextTheme, pages: nextPages, vault: nextVault });
       }
     });
@@ -678,8 +743,6 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       unlistenPromise.then((fn) => fn());
     };
   }, [findSlotAtPhysicalPos, persistConfig, showToast]);
-
-  const currentPage = config?.pages[pageIndex] ?? config?.pages[0];
 
   const volInFlightRef = useRef(false);
   const pendingVolDeltaRef = useRef(0);
@@ -719,13 +782,19 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   );
 
   const handleExecute = useCallback(
-    async (item: ButtonItem) => {
+    async (item: ButtonItem, slotIdx?: number) => {
       if (Date.now() < suppressClickUntilRef.current) return;
       if (item.action.type === "page") {
         const cur = configRef.current;
         if (cur && item.action.pageIndex >= 0 && item.action.pageIndex < cur.pages.length) {
           setPageIndex(item.action.pageIndex);
         }
+        return;
+      }
+      // A folder opens in place; the footer then offers the way back
+      if (item.action.type === "deck_folder") {
+        const next = slotIdx === undefined ? null : pathInto(folderPathRef.current, String(slotIdx));
+        if (next) setFolderPath(next);
         return;
       }
       if (item.action.type === "widget") {
@@ -748,59 +817,72 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         showToast(tRef.current("toast.execError", { error: String(e) }));
       }
     },
-    [showToast]
+    [showToast, setPageIndex]
   );
 
   const handleEditSlot = useCallback((slotIdx: number) => {
     setEditingSlot(slotIdx);
   }, []);
 
+  // Replaces the open grid's slots with f(slots) in the latest config
+  const updateViewSlots = (f: (slots: Record<string, ButtonItem>) => Record<string, ButtonItem>) => {
+    const cur = configRef.current;
+    if (!cur) return;
+    persistConfig({ ...cur, pages: updateSlotsAt(cur.pages, viewLoc(), f) });
+  };
+
+  const noFreeSlotText = () => tRef.current(noFreeSlotKey(folderPathRef.current));
+
+  // What the editor shows, kept while it fades out after closing: by then the open grid may be
+  // the folder just opened from it, where the same slot holds another tile or none
+  const editorShownRef = useRef<{
+    key: string;
+    item: ButtonItem | undefined;
+    depth: number;
+    targets: NamedLocation[];
+  } | null>(null);
+
   const handleSaveSlot = (slotIdx: number, item: ButtonItem) => {
-    if (!config || !currentPage) return;
-    const nextSlots = { ...currentPage.slots, [String(slotIdx)]: item };
-    const nextPages = config.pages.map((p, idx) =>
-      idx === pageIndex ? { ...p, slots: nextSlots } : p
-    );
-    persistConfig({ ...config, pages: nextPages });
+    updateViewSlots((slots) => ({ ...slots, [String(slotIdx)]: item }));
+    if (editorShownRef.current) editorShownRef.current = { ...editorShownRef.current, item };
     setEditingSlot(null);
   };
 
-  const handleDeleteSlot = (slotIdx: number) => {
-    if (!config || !currentPage) return;
-    const nextSlots = { ...currentPage.slots };
-    delete nextSlots[String(slotIdx)];
-    const nextPages = config.pages.map((p, idx) =>
-      idx === pageIndex ? { ...p, slots: nextSlots } : p
-    );
-    persistConfig({ ...config, pages: nextPages });
+  // Saves the folder tile from the editor, then opens it to edit the tiles inside
+  const handleOpenFolderFromEditor = (slotIdx: number, item: ButtonItem) => {
+    const next = pathInto(folderPathRef.current, String(slotIdx));
+    handleSaveSlot(slotIdx, item);
+    if (next) setFolderPath(next);
+  };
+
+  // A folder takes its tiles with it, so a non-empty one asks first
+  const handleDeleteSlot = async (slotIdx: number) => {
+    const target = configRef.current && slotsAt(configRef.current.pages, viewLoc())?.[String(slotIdx)];
+    if (!target) return;
+    const inside = countInside(target);
+    if (inside > 0) {
+      const ok = await confirmDialog(t("folder.deleteConfirm", { name: target.label, count: inside }), {
+        title: t("common.delete"),
+        kind: "warning",
+        okLabel: t("common.delete"),
+        cancelLabel: t("common.cancel"),
+      }).catch(() => false);
+      if (!ok) return;
+    }
+    updateViewSlots((slots) => withoutKey(slots, String(slotIdx)));
     setEditingSlot(null);
   };
 
   const handleDuplicateSlot = (slotIdx: number) => {
-    if (!config || !currentPage) return;
-    const src = currentPage.slots[String(slotIdx)];
-    if (!src) return;
-    const total = config.grid.columns * config.grid.rows;
-    let freeSlot: number | null = null;
-    for (let i = 0; i < total; i++) {
-      if (!currentPage.slots[String(i)]) {
-        freeSlot = i;
-        break;
-      }
-    }
+    const src = viewSlots[String(slotIdx)];
+    if (!src || !config) return;
+    const freeSlot = firstFreeSlot(viewSlots, config.grid.columns * config.grid.rows);
     if (freeSlot === null) {
-      showToast(t("toast.noFreeSlot"));
+      showToast(noFreeSlotText());
       return;
     }
-    const copyItem: ButtonItem = {
-      ...structuredClone(src),
-      id: `btn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    };
-    const nextSlots = { ...currentPage.slots, [String(freeSlot)]: copyItem };
-    const nextPages = config.pages.map((p, idx) =>
-      idx === pageIndex ? { ...p, slots: nextSlots } : p
-    );
-    persistConfig({ ...config, pages: nextPages });
+    // Fresh ids inside a copied folder as well
+    updateViewSlots((slots) => ({ ...slots, [String(freeSlot)]: cloneWithNewIds(src, newTileId) }));
     showToast(t("toast.duplicated", { label: src.label }));
   };
 
@@ -835,21 +917,18 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
 
   useEffect(() => {
     setContextMenu(null);
-  }, [pageIndex, modalOpen]);
+  }, [pageIndex, viewKey, modalOpen]);
 
-  const handleMoveToVault = (slotIdx: number) => {
+  // `edited`: the editor's unsaved changes, saved with the move
+  const handleMoveToVault = (slotIdx: number, edited?: ButtonItem) => {
     const cur = configRef.current;
     if (!cur) return;
-    const curP = cur.pages[pageIndexRef.current];
-    if (!curP) return;
-    const target = curP.slots[String(slotIdx)];
-    if (!target) return;
-
-    const nextSlots = { ...curP.slots };
-    delete nextSlots[String(slotIdx)];
-    const nextPages = cur.pages.map((p, idx) =>
-      idx === pageIndexRef.current ? { ...p, slots: nextSlots } : p
-    );
+    const loc = viewLoc();
+    const stored = slotsAt(cur.pages, loc)?.[String(slotIdx)];
+    if (!stored) return;
+    const target = edited ?? stored;
+    // A folder goes to the vault whole, with every tile inside
+    const nextPages = updateSlotsAt(cur.pages, loc, (slots) => withoutKey(slots, String(slotIdx)));
     const nextVault = [...(cur.vault ?? []), target];
     persistConfig({ ...cur, pages: nextPages, vault: nextVault });
     setEditingSlot(null);
@@ -857,113 +936,110 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
     showToast(tRef.current("toast.movedToVault", { label: target.label }));
   };
 
-  const handleRemoveFromVault = (id: string) => {
-    if (!config) return;
-    const nextVault = (config.vault ?? []).filter((v) => v.id !== id);
-    persistConfig({ ...config, vault: nextVault });
-  };
-
-  const placeDockItemAtSlot = (item: ButtonItem, targetSlot: number, removeVaultId: string | null) => {
+  // Deletes one vault entry for good. A folder takes its tiles with it, so a non-empty one asks
+  // first, as on the grid.
+  const handleRemoveFromVault = async (from: VaultRef) => {
+    const target = configRef.current && takeFromVault(configRef.current.vault ?? [], from.index, from.id).item;
+    if (!target) return;
+    const inside = countInside(target);
+    if (inside > 0) {
+      const ok = await confirmDialog(tRef.current("folder.deleteConfirm", { name: target.label, count: inside }), {
+        title: tRef.current("common.delete"),
+        kind: "warning",
+        okLabel: tRef.current("common.delete"),
+        cancelLabel: tRef.current("common.cancel"),
+      }).catch(() => false);
+      if (!ok) return;
+    }
+    // The config may have changed while the dialog was open
     const cur = configRef.current;
     if (!cur) return;
-    const curP = cur.pages[pageIndexRef.current];
-    if (!curP) return;
+    persistConfig({ ...cur, vault: takeFromVault(cur.vault ?? [], from.index, from.id).vault });
+  };
 
-    const nextSlots = { ...curP.slots };
-    const displaced = nextSlots[String(targetSlot)];
-    nextSlots[String(targetSlot)] = item;
-
-    let nextVault = cur.vault ?? [];
-    if (removeVaultId) {
-      nextVault = nextVault.filter((v) => v.id !== removeVaultId);
-    }
-    if (displaced) {
-      nextVault = [...nextVault, displaced];
-    }
-
-    const nextPages = cur.pages.map((p, idx) =>
-      idx === pageIndexRef.current ? { ...p, slots: nextSlots } : p
-    );
-    persistConfig({ ...cur, pages: nextPages, vault: nextVault });
+  const placeDockItemAtSlot = (item: ButtonItem, targetSlot: number, from: VaultRef | null) => {
+    const cur = configRef.current;
+    if (!cur) return;
+    // Null also for a folder from the vault too tall for this grid. The dock already turns its
+    // take-out off and says why, so nothing is announced.
+    const placed = placeTile(cur.pages, cur.vault ?? [], viewLoc(), targetSlot, item, from);
+    if (!placed) return;
+    persistConfig({ ...cur, pages: placed.pages, vault: placed.vault });
     showToast(
-      displaced
-        ? tRef.current("toast.placedDisplaced", { label: item.label, displaced: displaced.label })
+      placed.displaced
+        ? tRef.current("toast.placedDisplaced", { label: item.label, displaced: placed.displaced.label })
         : tRef.current("toast.added", { label: item.label })
     );
   };
 
-  const handleQuickInsertFromDock = (item: ButtonItem, removeVaultId?: string) => {
-    if (!config || !currentPage) return;
-    const total = config.grid.columns * config.grid.rows;
-    let freeSlot: number | null = null;
-    for (let i = 0; i < total; i++) {
-      if (!currentPage.slots[String(i)]) {
-        freeSlot = i;
-        break;
-      }
-    }
+  const handleQuickInsertFromDock = (item: ButtonItem, from?: VaultRef) => {
+    if (!config) return;
+    const freeSlot = firstFreeSlot(viewSlots, config.grid.columns * config.grid.rows);
     if (freeSlot === null) {
-      showToast(t("toast.noFreeSlot"));
+      showToast(noFreeSlotText());
       return;
     }
-    placeDockItemAtSlot(item, freeSlot, removeVaultId ?? null);
+    placeDockItemAtSlot(item, freeSlot, from ?? null);
   };
 
-  const handleTransferToPage = (slotIdx: number, targetPageIdx: number, move: boolean) => {
-    if (!config || !currentPage || targetPageIdx === pageIndex) return;
-    const srcItem = currentPage.slots[String(slotIdx)];
-    const targetPage = config.pages[targetPageIdx];
-    if (!srcItem || !targetPage) return;
-
-    const totalSlots = config.grid.columns * config.grid.rows;
-    let freeSlot: number | null = null;
-    for (let i = 0; i < totalSlots; i++) {
-      if (!targetPage.slots[String(i)]) {
-        freeSlot = i;
-        break;
+  // Copies or moves a tile of the open grid to another page grid or folder (first free slot).
+  // `edited`: the editor's unsaved changes, saved to the tile first.
+  const transferFromView = (slotIdx: number, target: Location, move: boolean, place: string, edited?: ButtonItem) => {
+    const cur = configRef.current;
+    if (!cur) return;
+    const loc = viewLoc();
+    const res = transferTile(
+      edited ? updateSlotsAt(cur.pages, loc, (s) => ({ ...s, [String(slotIdx)]: edited })) : cur.pages,
+      loc,
+      String(slotIdx),
+      target,
+      cur.grid.columns * cur.grid.rows,
+      move,
+      newTileId
+    );
+    if (!res.ok) {
+      if (res.reason === "full") {
+        showToast(
+          target.path.length > 0
+            ? tRef.current("toast.folderFull", { folder: place })
+            : tRef.current("toast.pageFull", { page: place })
+        );
       }
-    }
-    if (freeSlot === null) {
-      showToast(t("toast.pageFull", { page: targetPage.name }));
+      // "depth": the move list leaves such places out, so nothing is announced
       return;
     }
-
-    const copied: ButtonItem = {
-      ...structuredClone(srcItem),
-      id: move ? srcItem.id : `btn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    };
-
-    const nextPages = config.pages.map((p, idx) => {
-      if (idx === targetPageIdx) {
-        return { ...p, slots: { ...p.slots, [String(freeSlot)]: copied } };
-      }
-      if (move && idx === pageIndex) {
-        const nextSlots = { ...p.slots };
-        delete nextSlots[String(slotIdx)];
-        return { ...p, slots: nextSlots };
-      }
-      return p;
-    });
-
-    persistConfig({ ...config, pages: nextPages });
+    persistConfig({ ...cur, pages: res.pages });
     setEditingSlot(null);
-    showToast(t(move ? "toast.movedToPage" : "toast.copiedToPage", { page: targetPage.name }));
+    showToast(
+      target.path.length > 0
+        ? tRef.current(move ? "toast.movedToFolder" : "toast.copiedToFolder", { folder: place })
+        : tRef.current(move ? "toast.movedToPage" : "toast.copiedToPage", { page: place })
+    );
+  };
+
+  // A tile dragged onto the back button or a path crumb moves up to that level
+  const handleMoveToLevel = (slotIdx: number, level: number) => {
+    const loc = viewLoc();
+    if (level >= loc.path.length) return;
+    const cur = configRef.current;
+    const page = cur?.pages[loc.pageIndex];
+    if (!page) return;
+    const names = folderNames(page, loc.path, tRef.current("folder.untitled"));
+    transferFromView(slotIdx, { pageIndex: loc.pageIndex, path: loc.path.slice(0, level) }, true, names[level]);
   };
 
   const handleSwapSlot = (fromSlot: number, toSlot: number) => {
-    if (!config || !currentPage || fromSlot === toSlot) return;
-    const nextSlots = { ...currentPage.slots };
-    const fromItem = nextSlots[String(fromSlot)];
-    const toItem = nextSlots[String(toSlot)];
-    if (fromItem) nextSlots[String(toSlot)] = fromItem;
-    else delete nextSlots[String(toSlot)];
-    if (toItem) nextSlots[String(fromSlot)] = toItem;
-    else delete nextSlots[String(fromSlot)];
-
-    const nextPages = config.pages.map((p, idx) =>
-      idx === pageIndex ? { ...p, slots: nextSlots } : p
-    );
-    persistConfig({ ...config, pages: nextPages });
+    if (fromSlot === toSlot) return;
+    updateViewSlots((slots) => {
+      const nextSlots = { ...slots };
+      const fromItem = nextSlots[String(fromSlot)];
+      const toItem = nextSlots[String(toSlot)];
+      if (fromItem) nextSlots[String(toSlot)] = fromItem;
+      else delete nextSlots[String(toSlot)];
+      if (toItem) nextSlots[String(fromSlot)] = toItem;
+      else delete nextSlots[String(fromSlot)];
+      return nextSlots;
+    });
   };
 
   const handleSwapSlotRef = useRef(handleSwapSlot);
@@ -972,10 +1048,12 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   handleMoveToVaultRef.current = handleMoveToVault;
   const placeDockItemRef = useRef(placeDockItemAtSlot);
   placeDockItemRef.current = placeDockItemAtSlot;
+  const handleMoveToLevelRef = useRef(handleMoveToLevel);
+  handleMoveToLevelRef.current = handleMoveToLevel;
 
   const handleStartSlotDrag = useCallback((slotIdx: number, e: React.PointerEvent) => {
-    const curP = configRef.current?.pages[pageIndexRef.current];
-    const lbl = curP?.slots[String(slotIdx)]?.label ?? "";
+    const cur = configRef.current;
+    const lbl = (cur && slotsAt(cur.pages, viewLoc())?.[String(slotIdx)]?.label) ?? "";
     slotDragPendingRef.current = {
       fromSlot: slotIdx,
       label: lbl,
@@ -986,10 +1064,10 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   }, []);
 
   const handleStartDockDrag = useCallback(
-    (item: ButtonItem, removeVaultId: string | null, e: React.PointerEvent) => {
+    (item: ButtonItem, from: VaultRef | null, e: React.PointerEvent) => {
       dockDragPendingRef.current = {
         item,
-        removeVaultId,
+        from,
         startX: e.clientX,
         startY: e.clientY,
         active: false,
@@ -1009,7 +1087,9 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         if (p.active) {
           const overVault = isOverVaultDrop(e.clientX, e.clientY);
           setVaultHover(overVault);
-          const overSlot = overVault ? null : findSlotAtClientPos(e.clientX, e.clientY);
+          const overCrumb = overVault ? null : findCrumbAt(e.clientX, e.clientY);
+          setCrumbHover(overCrumb);
+          const overSlot = overVault || overCrumb !== null ? null : findSlotAtClientPos(e.clientX, e.clientY);
           setDragSwap({
             fromSlot: p.fromSlot,
             label: p.label,
@@ -1059,10 +1139,16 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         slotDragPendingRef.current = null;
         setDragSwap(null);
         setVaultHover(false);
+        setCrumbHover(null);
 
         if (p.active) {
           if (isOverVaultDrop(e.clientX, e.clientY)) {
             handleMoveToVaultRef.current(p.fromSlot);
+            return;
+          }
+          const level = findCrumbAt(e.clientX, e.clientY);
+          if (level !== null) {
+            handleMoveToLevelRef.current(p.fromSlot, level);
             return;
           }
           const overSlot = findSlotAtClientPos(e.clientX, e.clientY);
@@ -1082,7 +1168,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         if (d.active) {
           const overSlot = findSlotAtClientPos(e.clientX, e.clientY);
           if (overSlot !== null) {
-            placeDockItemRef.current(d.item, overSlot, d.removeVaultId);
+            placeDockItemRef.current(d.item, overSlot, d.from);
           }
         }
         return;
@@ -1095,6 +1181,11 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         setSwipeOffset(0);
         if (s.swiping && Math.abs(dx) >= 42) {
           suppressClickUntilRef.current = Date.now() + 260;
+          // Inside a folder a swipe to the right goes back one level; pages do not turn there
+          if (folderPathRef.current.length > 0) {
+            if (dx > 0) setFolderPath(folderPathRef.current.slice(0, -1));
+            return;
+          }
           const total = configRef.current?.pages.length ?? 1;
           const curIdx = pageIndexRef.current;
           if (dx < 0 && curIdx < total - 1) {
@@ -1112,6 +1203,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       swipeRef.current = null;
       setDragSwap(null);
       setVaultHover(false);
+      setCrumbHover(null);
       setSwipeOffset(0);
     };
 
@@ -1123,7 +1215,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
     };
-  }, [findSlotAtClientPos, isOverVaultDrop]);
+  }, [findSlotAtClientPos, isOverVaultDrop, findCrumbAt, setPageIndex]);
 
   const panelBgStyle = useMemo<React.CSSProperties>(() => {
     if (!config) return {};
@@ -1196,6 +1288,9 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
     FOOTER_H +
     PAD_Y * 2;
   const stageAlignRight = !shellRect && dockOnLeft;
+  // Page name, then each open folder's label
+  const crumbs = folderNames(currentPage, viewPath, t("folder.untitled"));
+  const inFolder = viewPath.length > 0;
 
   return (
     <I18nProvider value={i18n}>
@@ -1257,7 +1352,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
           }}
         >
           <span className="brand-dot" />
-          <span className="brand-title">{currentPage.name}</span>
+          <span className="brand-title">{crumbs[crumbs.length - 1]}</span>
           {editMode && <span className="edit-pill">{t("header.editing")}</span>}
         </div>
 
@@ -1350,7 +1445,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             }}
           >
             {Array.from({ length: totalSlots }, (_, idx) => {
-              const item = currentPage.slots[String(idx)];
+              const item = viewSlots[String(idx)];
               const resolvedIcon = item?.iconPath ? assetMap[item.iconPath] : undefined;
               let procKey = "";
               if (item?.action.type === "app") {
@@ -1372,7 +1467,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
 
               return (
                 <ButtonTile
-                  key={idx}
+                  key={`${viewKey}:${idx}`}
                   slotIndex={idx}
                   item={item}
                   resolvedIconAbsPath={resolvedIcon}
@@ -1406,7 +1501,42 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
             })}
           </main>
 
-          {/* Page Switcher Footer */}
+          {/* Inside a folder: back button and the path, each crumb a way up (and a drop target) */}
+          {inFolder ? (
+          <footer className="deck-footer deck-footer-folder">
+            <button
+              type="button"
+              className={`folder-back ${crumbHover === viewPath.length - 1 ? "crumb-drop-hover" : ""}`}
+              data-crumb-level={viewPath.length - 1}
+              onClick={() => setFolderPath(viewPath.slice(0, -1))}
+              title={t("footer.back")}
+            >
+              <ChevronLeft size={16} />
+              {t("footer.back")}
+            </button>
+            <div className="folder-crumbs">
+              {crumbs.map((name, level) =>
+                level < viewPath.length ? (
+                  <React.Fragment key={level}>
+                    <button
+                      type="button"
+                      className={`folder-crumb ${crumbHover === level ? "crumb-drop-hover" : ""}`}
+                      data-crumb-level={level}
+                      onClick={() => setFolderPath(viewPath.slice(0, level))}
+                    >
+                      {name}
+                    </button>
+                    <span className="folder-crumb-sep">›</span>
+                  </React.Fragment>
+                ) : (
+                  <span key={level} className="folder-crumb folder-crumb-current">
+                    {name}
+                  </span>
+                )
+              )}
+            </div>
+          </footer>
+          ) : (
           <footer className="deck-footer">
             <button
               type="button"
@@ -1441,6 +1571,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
               <ChevronRight size={16} />
             </button>
           </footer>
+          )}
         </div>
 
         {dockMounted && (
@@ -1453,14 +1584,15 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
               onRemoveFromVault={handleRemoveFromVault}
               onStartDockDrag={handleStartDockDrag}
               onClose={() => setDockOpen(false)}
+              canPlace={(item) => fitsAtDepth(item, viewPath.length)}
             />
           </div>
         )}
       </div>
 
-      {contextMenu && currentPage.slots[String(contextMenu.slotIndex)] && (() => {
+      {contextMenu && viewSlots[String(contextMenu.slotIndex)] && (() => {
         const ctxSlot = contextMenu.slotIndex;
-        const ctxItem = currentPage.slots[String(ctxSlot)];
+        const ctxItem = viewSlots[String(ctxSlot)];
         return (
           <div
             className="tile-context-menu"
@@ -1473,10 +1605,18 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
                 className="ctx-menu-item"
                 onClick={() => {
                   setContextMenu(null);
-                  handleExecute(ctxItem);
+                  handleExecute(ctxItem, ctxSlot);
                 }}
               >
-                <Play size={13} /> {t("menu.run")}
+                {isFolder(ctxItem) ? (
+                  <>
+                    <FolderOpen size={13} /> {t("menu.openTileFolder")}
+                  </>
+                ) : (
+                  <>
+                    <Play size={13} /> {t("menu.run")}
+                  </>
+                )}
               </button>
             )}
             <button
@@ -1540,20 +1680,74 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
 
       {renderedModal && (
         <div className={`modal-layer ${modalVisible ? "modal-layer-visible" : ""}`}>
-          {renderedModal.kind === "editor" ? (
-            <ButtonEditorModal
-              key={`${pageIndex}-${renderedModal.slot}`}
-              slotIndex={renderedModal.slot}
-              currentPageIndex={pageIndex}
-              initialItem={currentPage.slots[String(renderedModal.slot)]}
-              pages={config.pages}
-              onSave={handleSaveSlot}
-              onDelete={handleDeleteSlot}
-              onMoveToVault={handleMoveToVault}
-              onTransferToPage={handleTransferToPage}
-              onClose={() => setEditingSlot(null)}
-            />
-          ) : (
+          {renderedModal.kind === "editor" ? (() => {
+            // Fresh while open; while closing, what it showed last
+            const shown =
+              editingSlot !== null || !editorShownRef.current
+                ? {
+                    key: `${pageIndex}-${viewKey}-${renderedModal.slot}`,
+                    item: viewSlots[String(renderedModal.slot)],
+                    depth: viewPath.length,
+                    targets: transferTargets(
+                      config.pages,
+                      { pageIndex, path: viewPath },
+                      String(renderedModal.slot),
+                      t("folder.untitled")
+                    ),
+                  }
+                : editorShownRef.current;
+            editorShownRef.current = shown;
+            return (
+              <ButtonEditorModal
+                key={shown.key}
+                slotIndex={renderedModal.slot}
+                initialItem={shown.item}
+                pages={config.pages}
+                folderDepth={shown.depth}
+                transferTargets={shown.targets}
+                onSave={handleSaveSlot}
+                onOpenFolder={handleOpenFolderFromEditor}
+                onDelete={handleDeleteSlot}
+                onMoveToVault={handleMoveToVault}
+                onTransfer={(slotIdx, target, move, edited) =>
+                  transferFromView(slotIdx, target, move, target.names[target.names.length - 1] ?? "", edited)
+                }
+                onClose={() => setEditingSlot(null)}
+                renderPreview={(item, icon) => (
+                  <ButtonTile
+                    slotIndex={-1}
+                    item={item}
+                    resolvedIconAbsPath={icon}
+                    theme={config.theme}
+                    cellSize={PREVIEW_CELL}
+                    borderRadius={Math.round((config.grid.borderRadius * PREVIEW_CELL) / config.grid.cellSize)}
+                    editMode={false}
+                    locked
+                    isDropHover={false}
+                    isDraggingSource={false}
+                    isRunning={false}
+                    isForeground={false}
+                    volumeState={volumeState}
+                    discordState={discordState}
+                    nowPlaying={nowPlaying}
+                    systemStats={systemStats}
+                    stockState={
+                      item.action.type === "widget" && item.action.kind === "stock" && item.action.market && item.action.symbol
+                        ? stockQuotes[stockKey(item.action.market, item.action.symbol)]
+                        : undefined
+                    }
+                    dataValues={item.action.type === "widget" && item.action.kind === "data" ? dataValues : undefined}
+                    clockText={clockText}
+                    onExecute={noop}
+                    onVolumeStep={noop}
+                    onEdit={noop}
+                    onContextMenu={noop}
+                    onStartSlotDrag={noop}
+                  />
+                )}
+              />
+            );
+          })() : (
             <SettingsDrawer
               config={config}
               currentPageIndex={pageIndex}
