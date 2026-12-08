@@ -57,6 +57,7 @@ import {
 import type { EditorTab } from "../editorTabs";
 import { isTKey, useI18n, type TKey } from "../i18n";
 import { keepEnter } from "../keepEnter";
+import { autoMetricKindOfRow, DEFAULT_TITLE_COLOR, STATE_COLORS } from "../metricColor";
 import { DATA_STATUS_KEYS } from "./DataTileBody";
 
 interface Props {
@@ -65,8 +66,6 @@ interface Props {
   // Built-in data sources, and the one picked (MANUAL_SOURCE for typed URLs)
   sources: DataSourceDef[];
   mode: string;
-  // The tile's text color, used by a row without its own color
-  textColor: string;
   // Editor tab shown: the data part and the rows part are hidden, not unmounted, on other tabs
   tab: EditorTab;
 }
@@ -87,7 +86,7 @@ const StatusBadge: React.FC<{ status: DataStatus }> = ({ status }) => {
   return <span className={`data-status data-status-${status}`}>{t(DATA_STATUS_KEYS[status])}</span>;
 };
 
-export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mode, textColor, tab }) => {
+export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mode, tab }) => {
   const { t, language } = useI18n();
   const rows = action.rows ?? [];
   const confirmed = action.confirmed === true;
@@ -810,7 +809,7 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
                     <input
                       type="text"
                       value={row.label}
-                      maxLength={8}
+                      maxLength={24}
                       placeholder={t("data.rowLabel")}
                       onChange={(e) => patch({ label: e.target.value })}
                       onKeyDown={keepEnter}
@@ -827,7 +826,7 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
                       title={t("data.rowColor")}
                       note={t("data.rowColorNote")}
                       value={row.color}
-                      defaultSwatch={{ color: textColor, title: t("data.rowColorDefault") }}
+                      defaultSwatch={{ color: DEFAULT_TITLE_COLOR, title: t("data.rowColorDefault") }}
                       onChange={(c) => patch({ color: c ?? undefined })}
                     />
                     <button
@@ -881,6 +880,25 @@ export const DataTileEditor: React.FC<Props> = ({ action, onChange, sources, mod
                         </button>
                       ))}
                     </div>
+                  </div>
+                  <div className="data-row-auto-color">
+                    {autoMetricKindOfRow(row) !== null ? (
+                      <>
+                        <span className="state-dots" aria-hidden="true">
+                          <span className="state-dot" style={{ backgroundColor: STATE_COLORS.normal }} />
+                          <span className="state-dot" style={{ backgroundColor: STATE_COLORS.load }} />
+                          <span className="state-dot" style={{ backgroundColor: STATE_COLORS.high }} />
+                        </span>
+                        <span>{t("data.valueColorAuto")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="state-dots" aria-hidden="true">
+                          <span className="state-dot" style={{ backgroundColor: STATE_COLORS.neutral }} />
+                        </span>
+                        <span>{t("data.valueColorNeutral")}</span>
+                      </>
+                    )}
                   </div>
                   {/* A row that no longer passes the address check always shows why */}
                   {(advanced || !valid) && (

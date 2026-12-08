@@ -7,9 +7,10 @@
  */
 import React from "react";
 import { KeyRound, Lock, TriangleAlert, Unplug } from "lucide-react";
-import { parseHexColor } from "../color";
 import { dataKey, dataTileNotice, formatDataValue, MAX_DATA_ROWS, type DataStatus, type DataValueState, type DataWidget } from "../dataTile";
 import { useI18n, type TKey } from "../i18n";
+import { resolveRowValueColor, resolveTitleColor, STATE_COLORS } from "../metricColor";
+import { FitStatRow } from "./FitText";
 
 export const DATA_STATUS_KEYS: Record<DataStatus | "unconfirmed", TKey> = {
   ok: "data.status.ok",
@@ -25,11 +26,10 @@ export const DATA_STATUS_KEYS: Record<DataStatus | "unconfirmed", TKey> = {
 interface Props {
   action: DataWidget;
   values?: Record<string, DataValueState>;
-  // Value color of a row without its own color
-  textColor: string;
+  cellSize: number;
 }
 
-export const DataTileBody: React.FC<Props> = ({ action, values, textColor }) => {
+export const DataTileBody: React.FC<Props> = ({ action, values, cellSize }) => {
   const { t, language } = useI18n();
   const rows = (action.rows ?? []).slice(0, MAX_DATA_ROWS);
 
@@ -53,29 +53,52 @@ export const DataTileBody: React.FC<Props> = ({ action, values, textColor }) => 
         const status = state?.status ?? "pending";
         const ok = status === "ok";
         const tip = [row.label, t(DATA_STATUS_KEYS[status]), state?.message].filter(Boolean).join(" · ");
+        const titleColor = resolveTitleColor(row.color);
         if (status === "auth") {
+          const authText = t("tile.dataAuth");
           return (
-            <div key={i} className="widget-stat-row widget-stat-auth" title={tip}>
-              <span className="widget-k">{row.label}</span>
-              <span className="widget-v widget-v-auth">
-                <KeyRound size={12} className="widget-data-icon" color="#FBBF24" />
-                <span>{t("tile.dataAuth")}</span>
-              </span>
-            </div>
+            <FitStatRow
+              key={i}
+              label={row.label}
+              value={
+                <>
+                  <KeyRound size={12} className="widget-data-icon" color="#FBBF24" />
+                  <span>{authText}</span>
+                </>
+              }
+              valueKey={`auth:${authText}`}
+              titleColor={titleColor}
+              valueColor={STATE_COLORS.unavailable}
+              rowCount={rows.length}
+              title={tip}
+              auth
+              fitKey={cellSize}
+            />
           );
         }
+        const formatted = formatDataValue(state, row, language);
+        const valueColor = resolveRowValueColor(row, state);
         return (
-          <div key={i} className="widget-stat-row" title={tip}>
-            <span className="widget-k">{row.label}</span>
-            <span className="widget-v" style={{ color: ok ? (parseHexColor(row.color ?? "") ?? textColor) : "#94A3B8" }}>
-              {status === "unreachable" ? (
-                <Unplug size={12} className="widget-data-icon" />
-              ) : !ok && status !== "pending" ? (
-                <TriangleAlert size={12} className="widget-data-icon" color="#FBBF24" />
-              ) : null}
-              {formatDataValue(state, row, language)}
-            </span>
-          </div>
+          <FitStatRow
+            key={i}
+            label={row.label}
+            value={
+              <>
+                {status === "unreachable" ? (
+                  <Unplug size={12} className="widget-data-icon" />
+                ) : !ok && status !== "pending" ? (
+                  <TriangleAlert size={12} className="widget-data-icon" color="#FBBF24" />
+                ) : null}
+                {formatted}
+              </>
+            }
+            valueKey={`${status}:${formatted}`}
+            titleColor={titleColor}
+            valueColor={valueColor}
+            rowCount={rows.length}
+            title={tip}
+            fitKey={cellSize}
+          />
         );
       })}
     </div>

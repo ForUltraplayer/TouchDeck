@@ -1713,38 +1713,52 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
                   transferFromView(slotIdx, target, move, target.names[target.names.length - 1] ?? "", edited)
                 }
                 onClose={() => setEditingSlot(null)}
-                renderPreview={(item, icon) => (
-                  <ButtonTile
-                    slotIndex={-1}
-                    item={item}
-                    resolvedIconAbsPath={icon}
-                    theme={config.theme}
-                    cellSize={PREVIEW_CELL}
-                    borderRadius={Math.round((config.grid.borderRadius * PREVIEW_CELL) / config.grid.cellSize)}
-                    editMode={false}
-                    locked
-                    isDropHover={false}
-                    isDraggingSource={false}
-                    isRunning={false}
-                    isForeground={false}
-                    volumeState={volumeState}
-                    discordState={discordState}
-                    nowPlaying={nowPlaying}
-                    systemStats={systemStats}
-                    stockState={
-                      item.action.type === "widget" && item.action.kind === "stock" && item.action.market && item.action.symbol
-                        ? stockQuotes[stockKey(item.action.market, item.action.symbol)]
-                        : undefined
-                    }
-                    dataValues={item.action.type === "widget" && item.action.kind === "data" ? dataValues : undefined}
-                    clockText={clockText}
-                    onExecute={noop}
-                    onVolumeStep={noop}
-                    onEdit={noop}
-                    onContextMenu={noop}
-                    onStartSlotDrag={noop}
-                  />
-                )}
+                renderPreview={(item, icon) => {
+                  // Render at the real deck tile size and scale as a whole so font metrics,
+                  // padding, wrapping and truncation match the real deck tile identically.
+                  const scale = PREVIEW_CELL / config.grid.cellSize;
+                  return (
+                    <div
+                      className="editor-preview-scale"
+                      style={{
+                        width: config.grid.cellSize,
+                        height: config.grid.cellSize,
+                        transform: `scale(${scale})`,
+                      }}
+                    >
+                      <ButtonTile
+                        slotIndex={-1}
+                        item={item}
+                        resolvedIconAbsPath={icon}
+                        theme={config.theme}
+                        cellSize={config.grid.cellSize}
+                        borderRadius={config.grid.borderRadius}
+                        editMode={false}
+                        locked
+                        isDropHover={false}
+                        isDraggingSource={false}
+                        isRunning={false}
+                        isForeground={false}
+                        volumeState={volumeState}
+                        discordState={discordState}
+                        nowPlaying={nowPlaying}
+                        systemStats={systemStats}
+                        stockState={
+                          item.action.type === "widget" && item.action.kind === "stock" && item.action.market && item.action.symbol
+                            ? stockQuotes[stockKey(item.action.market, item.action.symbol)]
+                            : undefined
+                        }
+                        dataValues={item.action.type === "widget" && item.action.kind === "data" ? dataValues : undefined}
+                        clockText={clockText}
+                        onExecute={noop}
+                        onVolumeStep={noop}
+                        onEdit={noop}
+                        onContextMenu={noop}
+                        onStartSlotDrag={noop}
+                      />
+                    </div>
+                  );
+                }}
               />
             );
           })() : (

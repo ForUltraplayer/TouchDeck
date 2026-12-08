@@ -30,8 +30,11 @@ import {
 import { assetUrl, hexToRgba } from "../api";
 import { countInside } from "../deckFolder";
 import { DataTileBody } from "./DataTileBody";
+import { FitStatRow, FitText } from "./FitText";
 import { DEFAULT_METRICS, type DataValueState } from "../dataTile";
 import { useI18n, type TKey } from "../i18n";
+import { resolveSysStatValueColor, resolveTitleColor, STATE_COLORS } from "../metricColor";
+import { labelFitBounds, WIDGET_SUB_MIN_FONT, WIDGET_TRACK_MIN_FONT } from "../textFit";
 import type {
   ButtonItem,
   DiscordState,
@@ -273,6 +276,9 @@ export const ButtonTile: React.FC<Props> = React.memo(({
       : item.fontSize || 13;
 
   const isWidget = item.action.type === "widget";
+  const hasMiniTitle = item.action.type === "media" && item.action.command === "play_pause" && Boolean(nowPlaying);
+  const hasFolderCount = item.action.type === "deck_folder";
+  const labelBounds = labelFitBounds(effectiveFontSize, cellSize, { hasMiniTitle, hasFolderCount });
   const isSysVol = item.action.type === "volume" && item.action.target !== "mic";
   const volCommand =
     isSysVol && item.action.type === "volume" && (item.action.command === "up" || item.action.command === "down")
@@ -284,6 +290,8 @@ export const ButtonTile: React.FC<Props> = React.memo(({
       type="button"
       data-slot-index={slotIndex >= 0 ? slotIndex : undefined}
       className={`tile tile-filled tile-style-${hasCustomBg ? "solid" : buttonStyle} ${
+        hasMiniTitle ? "tile-has-mini-title" : ""
+      } ${hasFolderCount ? "tile-has-folder-count" : ""} ${
         editMode ? "tile-edit-wiggle" : ""
       } ${isDropHover ? "tile-drop-hover" : ""} ${isDraggingSource ? "tile-dragging-src" : ""}`}
       style={tileStyle}
@@ -395,13 +403,25 @@ export const ButtonTile: React.FC<Props> = React.memo(({
       )}
 
       {isWidget && item.action.type === "widget" ? (
-        <div className="widget-box">
+        <div className={`widget-box ${cellSize < 96 ? "widget-box-compact" : ""}`}>
           {item.action.kind === "clock" && (
             <>
-              <div className="widget-main" style={{ fontSize: Math.round(cellSize * 0.2) }}>
-                {clockText.time}
-              </div>
-              <div className="widget-sub">{clockText.date}</div>
+              <FitText
+                as="div"
+                className="widget-main"
+                text={clockText.time}
+                baseSize={Math.round(cellSize * 0.2)}
+                minSize={12}
+                fitKey={cellSize}
+              />
+              <FitText
+                as="div"
+                className="widget-sub"
+                text={clockText.date}
+                baseSize={10.5}
+                minSize={WIDGET_SUB_MIN_FONT}
+                fitKey={cellSize}
+              />
             </>
           )}
           {item.action.kind === "sys_stats" && (() => {
@@ -409,19 +429,16 @@ export const ButtonTile: React.FC<Props> = React.memo(({
               item.action.metrics && item.action.metrics.length > 0
                 ? item.action.metrics
                 : DEFAULT_METRICS;
-            const tempColor = (t: number | null | undefined) =>
-              t === null || t === undefined
-                ? "#94A3B8"
-                : t >= 80
-                ? "#F87171"
-                : t >= 65
-                ? "#FBBF24"
-                : "#38BDF8";
+            const titleColor = resolveTitleColor(item.textColor);
 
             const rows = metrics.slice(0, 4).map((m) => {
               switch (m) {
                 case "cpu_pct":
-                  return { k: "CPU", v: systemStats ? `${systemStats.cpuPercent}%` : "--", c: "#34D399" };
+                  return {
+                    k: "CPU",
+                    v: systemStats ? `${systemStats.cpuPercent}%` : "--",
+                    c: resolveSysStatValueColor(m, systemStats?.cpuPercent),
+                  };
                 case "cpu_clk":
                   return {
                     k: "C.CLK",
@@ -429,39 +446,43 @@ export const ButtonTile: React.FC<Props> = React.memo(({
                       systemStats?.cpuClockMhz != null
                         ? `${(systemStats.cpuClockMhz / 1000).toFixed(2)}G`
                         : "--",
-                    c: "#60A5FA",
+                    c: resolveSysStatValueColor(m, systemStats?.cpuClockMhz),
                   };
                 // Read by data tiles from 0.3.6; an old selection points there.
                 case "cpu_temp":
-                  return { k: "C.TMP", v: t("tile.cpuTempMoved"), c: "#94A3B8" };
+                  return { k: "C.TMP", v: t("tile.cpuTempMoved"), c: STATE_COLORS.unavailable };
                 case "ram_pct":
-                  return { k: "RAM", v: systemStats ? `${systemStats.memPercent}%` : "--", c: "#34D399" };
+                  return {
+                    k: "RAM",
+                    v: systemStats ? `${systemStats.memPercent}%` : "--",
+                    c: resolveSysStatValueColor(m, systemStats?.memPercent),
+                  };
                 case "gpu_pct":
                   return {
                     k: "GPU",
                     v: systemStats?.gpuPercent != null ? `${systemStats.gpuPercent}%` : "--",
-                    c: "#A78BFA",
+                    c: resolveSysStatValueColor(m, systemStats?.gpuPercent),
                   };
                 case "gpu_temp":
                   return {
                     k: "G.TMP",
                     v: systemStats?.gpuTempC != null ? `${systemStats.gpuTempC}°C` : "--",
-                    c: tempColor(systemStats?.gpuTempC),
+                    c: resolveSysStatValueColor(m, systemStats?.gpuTempC),
                   };
                 case "gpu_clk":
                   return {
                     k: "G.CLK",
                     v: systemStats?.gpuClockMhz != null ? `${systemStats.gpuClockMhz}M` : "--",
-                    c: "#F472B6",
+                    c: resolveSysStatValueColor(m, systemStats?.gpuClockMhz),
                   };
                 case "vram_pct":
                   return {
                     k: "VRAM",
                     v: systemStats?.vramPercent != null ? `${systemStats.vramPercent}%` : "--",
-                    c: "#A78BFA",
+                    c: resolveSysStatValueColor(m, systemStats?.vramPercent),
                   };
                 default:
-                  return { k: m, v: "--", c: "#94A3B8" };
+                  return { k: m, v: "--", c: STATE_COLORS.unavailable };
               }
             });
 
@@ -469,12 +490,16 @@ export const ButtonTile: React.FC<Props> = React.memo(({
             return (
               <div className={`widget-stats-list ${dense ? "widget-stats-dense" : ""}`}>
                 {rows.map((r, i) => (
-                  <div key={i} className="widget-stat-row">
-                    <span className="widget-k">{r.k}</span>
-                    <span className="widget-v" style={{ color: r.c }}>
-                      {r.v}
-                    </span>
-                  </div>
+                  <FitStatRow
+                    key={i}
+                    label={r.k}
+                    value={r.v}
+                    valueKey={r.v}
+                    titleColor={titleColor}
+                    valueColor={r.c}
+                    rowCount={rows.length}
+                    fitKey={cellSize}
+                  />
                 ))}
               </div>
             );
@@ -509,48 +534,86 @@ export const ButtonTile: React.FC<Props> = React.memo(({
             const delay = quote && quote.delayMinutes > 0 ? t("tile.delayed", { n: quote.delayMinutes }) : null;
             const session = quote?.session ? t(SESSION_KEYS[quote.session]) : null;
             const priceText = quote ? fmt(quote.price, quote.decimals) : "--";
-            // Long prices (Bitcoin in won: "64,174,000") shrink to stay on one line.
-            const priceScale = Math.min(1, 8 / priceText.length);
+            const trackText = quote?.name ?? item.action.symbol ?? "--";
+            const changeText = quote
+              ? `${dir > 0 ? "▲" : dir < 0 ? "▼" : "-"} ${fmt(Math.abs(quote.change), quote.decimals)} (${
+                  quote.changePct > 0 ? "+" : ""
+                }${quote.changePct.toFixed(2)}%)`
+              : "";
+            const subText = [fetched, session, delay, status].filter(Boolean).join(" · ");
             return (
               <>
-                <div className="widget-track">{quote?.name ?? item.action.symbol ?? "--"}</div>
-                <div
+                <FitText
+                  as="div"
+                  className="widget-track"
+                  text={trackText}
+                  baseSize={11}
+                  minSize={WIDGET_TRACK_MIN_FONT}
+                  allowWrap={cellSize >= 96}
+                  fitKey={cellSize}
+                />
+                <FitText
+                  as="div"
                   className="widget-main"
+                  text={`${priceText}${quote && unit ? ` ${unit}` : ""}`}
+                  baseSize={Math.round(cellSize * 0.16)}
+                  minSize={10}
                   style={{
-                    fontSize: Math.round(cellSize * 0.16 * priceScale),
                     color: quote ? undefined : "#94A3B8",
                     whiteSpace: "nowrap",
                   }}
+                  fitKey={cellSize}
                 >
                   {priceText}
                   {quote && unit && <span className="widget-stock-unit">{unit}</span>}
-                </div>
+                </FitText>
                 {quote && (
-                  <div
+                  <FitText
+                    as="div"
                     className="widget-stock-change"
+                    text={changeText}
+                    baseSize={11}
+                    minSize={WIDGET_SUB_MIN_FONT}
                     style={{ color: dir > 0 ? STOCK_UP : dir < 0 ? STOCK_DOWN : "#CBD5E1" }}
-                  >
-                    {dir > 0 ? "▲" : dir < 0 ? "▼" : "-"} {fmt(Math.abs(quote.change), quote.decimals)} (
-                    {quote.changePct > 0 ? "+" : ""}
-                    {quote.changePct.toFixed(2)}%)
-                  </div>
+                    fitKey={cellSize}
+                  />
                 )}
-                <div className={`widget-sub ${error ? "widget-stock-error" : ""}`}>
-                  {[fetched, session, delay, status].filter(Boolean).join(" · ")}
-                </div>
+                <FitText
+                  as="div"
+                  className={`widget-sub ${error ? "widget-stock-error" : ""}`}
+                  text={subText}
+                  baseSize={10.5}
+                  minSize={WIDGET_SUB_MIN_FONT}
+                  fitKey={cellSize}
+                />
               </>
             );
           })()}
           {item.action.kind === "data" && (
-            <DataTileBody action={item.action} values={dataValues} textColor={item.textColor || "#FFFFFF"} />
+            <DataTileBody action={item.action} values={dataValues} cellSize={cellSize} />
           )}
           {item.action.kind === "now_playing" && (
             <>
               <Music size={Math.round(cellSize * 0.22)} color={nowPlaying?.playing ? "#34D399" : "#94A3B8"} />
-              <div className="widget-track">
-                {nowPlaying ? nowPlaying.title : t("tile.noTrack")}
-              </div>
-              {nowPlaying?.artist && <div className="widget-sub">{nowPlaying.artist}</div>}
+              <FitText
+                as="div"
+                className="widget-track"
+                text={nowPlaying ? nowPlaying.title : t("tile.noTrack")}
+                baseSize={11}
+                minSize={WIDGET_TRACK_MIN_FONT}
+                allowWrap
+                fitKey={cellSize}
+              />
+              {nowPlaying?.artist && (
+                <FitText
+                  as="div"
+                  className="widget-sub"
+                  text={nowPlaying.artist}
+                  baseSize={10.5}
+                  minSize={WIDGET_SUB_MIN_FONT}
+                  fitKey={cellSize}
+                />
+              )}
             </>
           )}
         </div>
@@ -575,15 +638,16 @@ export const ButtonTile: React.FC<Props> = React.memo(({
           </div>
 
           {item.showLabel && (
-            <span
+            <FitText
               className="tile-label"
-              style={{
-                color: item.textColor || "#FFFFFF",
-                fontSize: effectiveFontSize,
-              }}
-            >
-              {item.label}
-            </span>
+              wrapClassName="tile-label-wrap"
+              text={item.label}
+              baseSize={labelBounds.baseSize}
+              minSize={labelBounds.minSize}
+              allowWrap={labelBounds.allowWrap}
+              style={{ color: item.textColor || "#FFFFFF" }}
+              fitKey={cellSize}
+            />
           )}
 
           {item.action.type === "deck_folder" && (() => {

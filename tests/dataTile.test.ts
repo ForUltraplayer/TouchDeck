@@ -185,8 +185,9 @@ test("a picked sensor becomes a row that keeps its source reference", () => {
     preset: { source: "lhm", sensorId: "/amdcpu/0/temperature/2" },
   });
   const noUnit = rowFromItem({ ...item, unit: null, decimals: null, label: "GPU Hot Spot Temperature" }, "lhm");
-  assert.equal(noUnit.label, "GPU Hot");
+  assert.equal(noUnit.label, "GPU Hot Spot Tem");
   assert.equal("unit" in noUnit || "decimals" in noUnit, false);
+  assert.equal(defaultRowLabel({ ...item, label: "GPU Hot Spot" }), "GPU Hot Spot");
   assert.equal(defaultRowLabel({ ...item, label: "Fan #1" }), "Fan #1");
 });
 

@@ -13,7 +13,7 @@ export interface DataRow {
   unit?: string;
   // Fraction digits of a number; absent keeps the value as received
   decimals?: number;
-  // Value color on the tile; absent (rows saved before rows had colors too) uses the tile's text color
+  // Metric title color on the tile; absent stays grey (#94A3B8). Values never use this color.
   color?: string;
   // Built-in source and item the row was picked from. The tile always uses url and pointer.
   preset?: { source: string; sensorId: string };
@@ -26,6 +26,8 @@ export interface DataValueState {
   status: DataStatus;
   value: number | boolean | string | null;
   message: string | null;
+  // Hardware-node temperature [warn, crit] thresholds when LHM reports High Limit / Critical High Limit
+  limits?: [number, number] | null;
 }
 
 export interface DataSourceDef {
@@ -66,6 +68,7 @@ export interface SourceItem {
   decimals: number | null;
   url: string;
   pointer: string;
+  limits?: [number, number] | null;
 }
 
 export interface SourceProbe {
@@ -191,10 +194,10 @@ export function formatDataValue(state: DataValueState | undefined, row: DataRow,
   return row.unit ? `${text}${row.unit.startsWith("%") || row.unit.startsWith("°") ? "" : " "}${row.unit}` : text;
 }
 
-// Short row label from a sensor name: "Core (Tctl/Tdie)" -> "Core", "GPU Hot Spot" -> "GPU Hot"
+// Short row label from a sensor name: "Core (Tctl/Tdie)" -> "Core", "GPU Hot Spot" -> "GPU Hot Spot"
 export function defaultRowLabel(item: SourceItem): string {
   const base = item.label.replace(/\s*\(.*\)\s*/g, " ").trim() || item.label;
-  return base.length <= 8 ? base : base.slice(0, 8).trim();
+  return base.length <= 16 ? base : base.slice(0, 16).trim();
 }
 
 export function rowFromItem(item: SourceItem, source: string): DataRow {

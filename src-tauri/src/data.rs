@@ -182,11 +182,16 @@ pub struct DataValue {
     pub status: Status,
     pub value: Option<Scalar>,
     pub message: Option<String>,
+    /// Hardware-node temperature [warn, crit] thresholds when the source exposes High Limit and
+    /// Critical High Limit (DDR5 DIMM) or Warning / Critical Temperature (NVMe) sensors on the
+    /// same hardware node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<[f64; 2]>,
 }
 
 impl DataValue {
     fn status(status: Status, message: Option<String>) -> DataValue {
-        DataValue { status, value: None, message }
+        DataValue { status, value: None, message, limits: None }
     }
 
     fn of_fail(fail: &Fail) -> DataValue {
@@ -203,9 +208,14 @@ impl DataValue {
     fn of_body(body: &Value, pointer: &str) -> DataValue {
         match body.pointer(pointer).map(scalar_of) {
             None => DataValue::status(Status::Missing, None),
-            Some(Ok(v)) => DataValue { status: Status::Ok, value: Some(v), message: None },
+            Some(Ok(v)) => DataValue { status: Status::Ok, value: Some(v), message: None, limits: None },
             Some(Err(f)) => DataValue::of_fail(&f),
         }
+    }
+
+    fn with_limits(mut self, limits: Option<[f64; 2]>) -> DataValue {
+        self.limits = limits;
+        self
     }
 }
 
@@ -350,6 +360,9 @@ pub struct SourceItem {
     /// Resolved value request a tile row stores.
     pub url: String,
     pub pointer: String,
+    /// Hardware-node temperature [warn, crit] thresholds when present on the same hardware node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<[f64; 2]>,
 }
 
 // "51.9 °C" -> (°C, 1), "52.349" -> (none, 3), "-" -> nothing. A comma decimal counts too.
@@ -366,6 +379,96 @@ fn split_display(text: &str) -> (Option<String>, Option<u8>) {
     let decimals = number.rfind(['.', ',']).map_or(0, |i| number.len() - i - 1).min(3) as u8;
     let unit = t[end..].trim();
     ((!unit.is_empty()).then(|| unit.to_string()), Some(decimals))
+}
+
+// Leading finite number from a formatted sensor reading ("55.0 °C", "55,0 °C" -> 55.0).
+fn parse_display_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let end = t
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || c == ',' || (i == 0 && c == '-')))
+        .map_or(t.len(), |(i, _)| i);
+    let number = &t[..end];
+    if !number.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.replace(',', ".").parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+// Only Celsius (or absent unit when LHM omits it) matches our °C thresholds; °F / K are excluded.
+fn is_celsius_item(item: &SourceItem) -> bool {
+    match item.unit.as_deref().map(str::trim) {
+        Some(u) if !u.is_empty() => u.eq_ignore_ascii_case("°c") || u == "℃",
+        _ => item.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("temperature")),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TempLimitRole {
+    High,
+    CriticalHigh,
+    Warning,
+    Critical,
+}
+
+// Matches LHM hardware limit sensors: DDR5 DIMM "Thermal Sensor High Limit" /
+// "Thermal Sensor Critical High Limit" and NVMe "Warning Temperature" / "Critical Temperature".
+// Low limits are ignored.
+fn temp_limit_role(label: &str) -> Option<TempLimitRole> {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("critical high limit") {
+        Some(TempLimitRole::CriticalHigh)
+    } else if lower.contains("high limit") && !lower.contains("critical") {
+        Some(TempLimitRole::High)
+    } else if lower == "warning temperature" {
+        Some(TempLimitRole::Warning)
+    } else if lower == "critical temperature" {
+        Some(TempLimitRole::Critical)
+    } else {
+        None
+    }
+}
+
+fn apply_temp_limits(items: &mut [SourceItem]) {
+    // Per hardware node: [High, Critical High, Warning, Critical], first reading of each wins.
+    let mut per_node: HashMap<String, [Option<f64>; 4]> = HashMap::new();
+    for item in items.iter().filter(|i| is_celsius_item(i) && !i.group_id.trim().is_empty()) {
+        let Some(role) = temp_limit_role(&item.label) else { continue };
+        let Some(val) = item.display.as_deref().and_then(parse_display_number) else { continue };
+        let slot = &mut per_node.entry(item.group_id.clone()).or_default()[role as usize];
+        if slot.is_none() {
+            *slot = Some(val);
+        }
+    }
+    let valid = |warn: Option<f64>, crit: Option<f64>| match (warn, crit) {
+        (Some(w), Some(c)) if w < c => Some([w, c]),
+        _ => None,
+    };
+    // A node with both kinds uses High Limit / Critical High Limit.
+    let resolved: HashMap<String, [f64; 2]> = per_node
+        .into_iter()
+        .filter_map(|(group, [high, crit_high, warning, critical])| {
+            valid(high, crit_high).or_else(|| valid(warning, critical)).map(|pair| (group, pair))
+        })
+        .collect();
+    if resolved.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        if is_celsius_item(item)
+            && !item.group_id.trim().is_empty()
+            && !item.label.to_ascii_lowercase().contains("limit")
+            && temp_limit_role(&item.label).is_none()
+        {
+            if let Some(&pair) = resolved.get(&item.group_id) {
+                item.limits = Some(pair);
+            }
+        }
+    }
+}
+
+fn limits_map(items: &[SourceItem]) -> HashMap<String, [f64; 2]> {
+    items.iter().filter_map(|i| i.limits.map(|lim| (i.url.clone(), lim))).collect()
 }
 
 fn list_items(def: &SourceDef, list: &ListDef, base: &LocalUrl, body: &Value) -> Vec<SourceItem> {
@@ -393,6 +496,7 @@ fn list_items(def: &SourceDef, list: &ListDef, base: &LocalUrl, body: &Value) ->
                 decimals,
                 url: base.with_path(&def.value.url.replace("{id}", &encode_query(id))).to_string(),
                 pointer: def.value.pointer.clone(),
+                limits: None,
             });
         }
         for child in node.get(&list.children).and_then(Value::as_array).into_iter().flatten() {
@@ -406,6 +510,7 @@ fn list_items(def: &SourceDef, list: &ListDef, base: &LocalUrl, body: &Value) ->
     // the later ones cannot be read and are left out.
     let mut seen = std::collections::HashSet::new();
     out.retain(|item| seen.insert(item.id.clone()));
+    apply_temp_limits(&mut out);
     out
 }
 
@@ -488,6 +593,8 @@ struct Timing {
     /// A URL no tile asked for within this long is no longer fetched (tile off screen, tray).
     watch_ttl: Duration,
     forget_after: Duration,
+    /// Re-read hardware-node limits after this long so fast restarts without disconnects refresh.
+    limits_ttl: Duration,
 }
 
 const TIMING: Timing = Timing {
@@ -497,6 +604,7 @@ const TIMING: Timing = Timing {
     backoff_cap: Duration::from_secs(30),
     watch_ttl: Duration::from_secs(20),
     forget_after: Duration::from_secs(5 * 60),
+    limits_ttl: Duration::from_secs(5 * 60),
 };
 
 struct Entry {
@@ -532,10 +640,66 @@ enum Host {
     Down { failures: u32, retry_at: Instant, since: Instant },
 }
 
+/// Per-origin hardware-node temperature limits read from a source's item list (e.g. LHM
+/// `/data.json`). Refreshes on probe, credential save, reconnect, TTL expiry, or with backoff
+/// after a failed fetch. `gen` drops any in-flight result that started before an invalidation.
+struct LimitCache {
+    source_id: String,
+    list_url: LocalUrl,
+    limits: HashMap<String, [f64; 2]>,
+    gen: u64,
+    loaded: bool,
+    loaded_at: Option<Instant>,
+    in_flight: bool,
+    failures: u32,
+    retry_at: Instant,
+    touched_at: Instant,
+}
+
+impl LimitCache {
+    fn invalidate(&mut self, now: Instant) {
+        self.gen = self.gen.wrapping_add(1);
+        self.limits.clear();
+        self.loaded = false;
+        self.loaded_at = None;
+        self.failures = 0;
+        self.retry_at = now;
+    }
+
+    fn is_due(&self, now: Instant, ttl: Duration) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if self.loaded {
+            self.loaded_at.is_some_and(|at| now.saturating_duration_since(at) >= ttl)
+        } else {
+            now >= self.retry_at
+        }
+    }
+
+    fn next_due(&self, ttl: Duration) -> Option<Instant> {
+        if self.in_flight {
+            return None;
+        }
+        if self.loaded {
+            self.loaded_at.map(|at| at + ttl)
+        } else {
+            Some(self.retry_at)
+        }
+    }
+}
+
+fn origin_needs_auth(entries: &HashMap<String, Entry>, origin: Origin) -> bool {
+    entries
+        .values()
+        .any(|e| e.url.origin() == origin && matches!(e.result, Some(Err(Fail::Auth(_)))))
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
     hosts: HashMap<Origin, Host>,
+    limits: HashMap<Origin, LimitCache>,
 }
 
 struct Shared {
@@ -596,23 +760,32 @@ impl DataService {
             .iter()
             .map(|t| LocalUrl::parse(&t.url).filter(|_| valid_pointer(&t.pointer)))
             .collect();
-        // The URL, shortest interval and any health path asked for each URL in this call.
-        let mut asked: HashMap<String, (&LocalUrl, Duration, Option<&String>)> = HashMap::new();
+        // The URL, shortest interval, health path, and source id asked for each URL in this call.
+        struct Asked<'a> {
+            url: &'a LocalUrl,
+            interval: Duration,
+            health: Option<&'a String>,
+            source_id: Option<&'a str>,
+        }
+        let mut asked: HashMap<String, Asked<'_>> = HashMap::new();
         for (t, url) in targets.iter().zip(&parsed) {
             let Some(url) = url else { continue };
             let interval = t
                 .interval_ms
                 .map_or(self.timing.min_interval, Duration::from_millis)
                 .clamp(self.timing.min_interval, self.timing.max_interval);
-            let health = t.source.as_deref().and_then(source_by_id).and_then(|s| s.health.as_ref());
-            let slot = asked.entry(url.to_string()).or_insert((url, interval, None));
-            slot.1 = slot.1.min(interval);
-            slot.2 = slot.2.or(health);
+            let source_def = t.source.as_deref().and_then(source_by_id);
+            let health = source_def.and_then(|s| s.health.as_ref());
+            let source_id = source_def.filter(|s| s.list.is_some()).map(|s| s.id.as_str());
+            let slot = asked.entry(url.to_string()).or_insert(Asked { url, interval, health: None, source_id: None });
+            slot.interval = slot.interval.min(interval);
+            slot.health = slot.health.or(health);
+            slot.source_id = slot.source_id.or(source_id);
         }
 
         let mut wake = false;
         let mut state = lock(&self.shared.state);
-        for (key, (url, interval, health)) in asked {
+        for (key, Asked { url, interval, health, source_id }) in asked {
             let e = state.entries.entry(key).or_insert_with(|| Entry {
                 url: url.clone(),
                 health: None,
@@ -634,18 +807,45 @@ impl DataService {
             }
             e.interval = interval;
             e.health = health.cloned();
+            if let Some(sid) = source_id.and_then(source_by_id) {
+                if let Some(list) = &sid.list {
+                    let origin = url.origin();
+                    let host_up = matches!(state.hosts.get(&origin), Some(Host::Up));
+                    let auth_blocked = origin_needs_auth(&state.entries, origin);
+                    let cache = state.limits.entry(origin).or_insert_with(|| LimitCache {
+                        source_id: sid.id.clone(),
+                        list_url: url.with_path(&list.url),
+                        limits: HashMap::new(),
+                        gen: 0,
+                        loaded: false,
+                        loaded_at: None,
+                        in_flight: false,
+                        failures: 0,
+                        retry_at: now,
+                        touched_at: now,
+                    });
+                    cache.touched_at = now;
+                    if host_up && !auth_blocked && cache.is_due(now, self.timing.limits_ttl) {
+                        wake = true;
+                    }
+                }
+            }
         }
-        let entries = &state.entries;
+        let State { entries, limits, .. } = &*state;
         let out = targets
             .iter()
             .zip(&parsed)
             .map(|(t, url)| match url {
                 None => DataValue::status(Status::Invalid, None),
-                Some(url) => match entries.get(&url.to_string()).and_then(|e| e.result.as_ref()) {
-                    None => DataValue::status(Status::Pending, None),
-                    Some(Ok(body)) => DataValue::of_body(body, &t.pointer),
-                    Some(Err(f)) => DataValue::of_fail(f),
-                },
+                Some(url) => {
+                    let url_str = url.to_string();
+                    let row_limits = limits.get(&url.origin()).and_then(|c| c.limits.get(&url_str)).copied();
+                    match entries.get(&url_str).and_then(|e| e.result.as_ref()) {
+                        None => DataValue::status(Status::Pending, None),
+                        Some(Ok(body)) => DataValue::of_body(body, &t.pointer).with_limits(row_limits),
+                        Some(Err(f)) => DataValue::of_fail(f),
+                    }
+                }
             })
             .collect();
         drop(state);
@@ -661,8 +861,13 @@ impl DataService {
             return DataValue::status(Status::Invalid, None);
         };
         let health = source.and_then(source_by_id).and_then(|s| s.health.as_deref());
+        let row_limits = lock(&self.shared.state)
+            .limits
+            .get(&url.origin())
+            .and_then(|c| c.limits.get(&url.to_string()))
+            .copied();
         match fetch_checked(&self.shared, &url, health) {
-            Ok(body) => DataValue::of_body(&body, pointer),
+            Ok(body) => DataValue::of_body(&body, pointer).with_limits(row_limits),
             Err(f) => DataValue::of_fail(&f),
         }
     }
@@ -678,7 +883,29 @@ impl DataService {
         };
         let auth = self.shared.auth_for(base.port);
         match fetch_json(&base.with_path(&list.url), auth.as_deref(), LIST_TIMEOUT) {
-            Ok(body) => SourceProbe { status: Status::Ok, message: None, items: list_items(def, list, &base, &body) },
+            Ok(body) => {
+                let items = list_items(def, list, &base, &body);
+                let map = limits_map(&items);
+                let now = Instant::now();
+                let mut st = lock(&self.shared.state);
+                let next_gen = st.limits.get(&base.origin()).map_or(0, |c| c.gen.wrapping_add(1));
+                st.limits.insert(
+                    base.origin(),
+                    LimitCache {
+                        source_id: def.id.clone(),
+                        list_url: base.with_path(&list.url),
+                        limits: map,
+                        gen: next_gen,
+                        loaded: true,
+                        loaded_at: Some(now),
+                        in_flight: false,
+                        failures: 0,
+                        retry_at: now,
+                        touched_at: now,
+                    },
+                );
+                SourceProbe { status: Status::Ok, message: None, items }
+            }
             Err(f) => {
                 let v = DataValue::of_fail(&f);
                 SourceProbe { status: v.status, message: v.message, items: Vec::new() }
@@ -721,6 +948,11 @@ impl DataService {
         let now = Instant::now();
         let mut state = lock(&self.shared.state);
         state.hosts.retain(|origin, _| origin.1 != port);
+        for (origin, c) in &mut state.limits {
+            if origin.1 == port {
+                c.invalidate(now);
+            }
+        }
         for e in state.entries.values_mut().filter(|e| e.url.port == port) {
             e.next_due = now;
             e.failures = 0;
@@ -763,7 +995,7 @@ const GLOBAL_PARALLEL: usize = 8;
 /// server are gone. The same rule holds over all ports with GLOBAL_PARALLEL. An origin not known
 /// to be up gets one request at a time, after its retry time if it refused.
 fn take_due(state: &mut State, now: Instant) -> Vec<(String, LocalUrl, Option<String>)> {
-    let State { entries, hosts } = state;
+    let State { entries, hosts, .. } = state;
     // Per port: requests out, and how many of them are for URLs not known to answer
     let mut busy: HashMap<u16, (usize, usize)> = HashMap::new();
     // The same over all ports
@@ -813,7 +1045,7 @@ fn take_due(state: &mut State, now: Instant) -> Vec<(String, LocalUrl, Option<St
 
 /// Stores the answer to a request sent at `sent` and what it says about its server.
 fn land(state: &mut State, timing: &Timing, key: &str, url: &LocalUrl, sent: Instant, result: Result<Value, Fail>, now: Instant) {
-    let State { entries, hosts } = state;
+    let State { entries, hosts, limits } = state;
     if let Some(e) = entries.get_mut(key) {
         e.in_flight = false;
         // Sent with the login from before a save: its failure says nothing about the new one,
@@ -826,6 +1058,9 @@ fn land(state: &mut State, timing: &Timing, key: &str, url: &LocalUrl, sent: Ins
     if let Err(Fail::Unreachable(m)) = &result {
         // Nothing listens there: every URL of that server waits for the same retry. Requests that
         // were out together when it stopped count as one refusal.
+        if let Some(c) = limits.get_mut(&origin) {
+            c.invalidate(now);
+        }
         let retry_at = match hosts.get(&origin).copied() {
             Some(Host::Down { retry_at, since, .. }) if since >= sent => retry_at,
             prev => {
@@ -856,6 +1091,15 @@ fn land(state: &mut State, timing: &Timing, key: &str, url: &LocalUrl, sent: Ins
         }
         Err(f) => {
             e.failures += 1;
+            // First Missing after sensors were working can mean LHM restarted and re-enumerated:
+            // trigger a single limit refresh rather than waiting for the full TTL.
+            if matches!(f, Fail::Missing) && e.failures == 1 {
+                if let Some(c) = limits.get_mut(&origin) {
+                    if c.loaded {
+                        c.invalidate(now);
+                    }
+                }
+            }
             e.next_due = now + backoff(e.failures, timing.backoff_base, timing.backoff_cap);
             e.result = Some(Err(f));
         }
@@ -879,14 +1123,34 @@ fn run_worker(shared: Arc<Shared>, timing: Timing) {
     let mut state = lock(&shared.state);
     loop {
         let now = Instant::now();
-        let State { entries, hosts } = &mut *state;
+        let State { entries, hosts, limits } = &mut *state;
         entries.retain(|_, e| now.saturating_duration_since(e.watched_until) < timing.forget_after);
         hosts.retain(|origin, _| entries.values().any(|e| e.url.origin() == *origin));
+        limits.retain(|origin, c| {
+            c.in_flight
+                || now.saturating_duration_since(c.touched_at) < timing.forget_after
+                || entries.values().any(|e| e.url.origin() == *origin)
+        });
         let due = take_due(&mut state, now);
-        if due.is_empty() {
+        // Fetch per-origin hardware limits when due (initial, retry after failure, or TTL refresh),
+        // only while the server is proven up and not blocked on HTTP 401/403.
+        let mut due_limits = Vec::new();
+        {
+            let State { entries, hosts, limits } = &mut *state;
+            for (&origin, c) in limits.iter_mut() {
+                if matches!(hosts.get(&origin), Some(Host::Up))
+                    && !origin_needs_auth(entries, origin)
+                    && c.is_due(now, timing.limits_ttl)
+                {
+                    c.in_flight = true;
+                    due_limits.push((origin, c.gen, c.source_id.clone(), c.list_url.clone()));
+                }
+            }
+        }
+        if due.is_empty() && due_limits.is_empty() {
             // A due URL held back by the requests out waits for one of them to land, which
             // wakes this loop; only later times count here.
-            let wait = state
+            let next_entry = state
                 .entries
                 .values()
                 .filter(|e| !e.in_flight && e.watched_until > now)
@@ -895,6 +1159,20 @@ fn run_worker(shared: Arc<Shared>, timing: Timing) {
                     _ => e.next_due,
                 })
                 .filter(|&at| at > now)
+                .min();
+            let next_limit = state
+                .limits
+                .iter()
+                .filter(|(&origin, _)| {
+                    matches!(state.hosts.get(&origin), Some(Host::Up))
+                        && !origin_needs_auth(&state.entries, origin)
+                })
+                .filter_map(|(_, c)| c.next_due(timing.limits_ttl))
+                .filter(|&at| at > now)
+                .min();
+            let wait = [next_entry, next_limit]
+                .into_iter()
+                .flatten()
                 .min()
                 .map_or(Duration::from_secs(60), |at| at.saturating_duration_since(now))
                 .clamp(Duration::from_millis(10), Duration::from_secs(5));
@@ -913,6 +1191,56 @@ fn run_worker(shared: Arc<Shared>, timing: Timing) {
             });
             if let Err(e) = spawned {
                 give_back(&mut lock(&shared.state), &timing, &key, Fail::Dropped(format!("worker thread: {e}")), Instant::now());
+            }
+        }
+        for (origin, req_gen, source_id, list_url) in due_limits {
+            let bg = Arc::clone(&shared);
+            let spawned = thread::Builder::new().name("touchdeck-limits".into()).spawn(move || {
+                let fetched = match source_by_id(&source_id).and_then(|def| def.list.as_ref().map(|l| (def, l))) {
+                    Some((def, list)) => {
+                        let auth = bg.auth_for(list_url.port);
+                        fetch_json(&list_url, auth.as_deref(), LIST_TIMEOUT)
+                            .map(|body| limits_map(&list_items(def, list, &list_url, &body)))
+                    }
+                    None => Err(Fail::Format("unknown source".into())),
+                };
+                let done_at = Instant::now();
+                let mut st = lock(&bg.state);
+                if let Some(c) = st.limits.get_mut(&origin) {
+                    c.in_flight = false;
+                    // Drop result if an invalidation (credentials, disconnect, probe) ran while in flight.
+                    if c.gen == req_gen {
+                        match fetched {
+                            Ok(map) => {
+                                c.limits = map;
+                                c.loaded = true;
+                                c.loaded_at = Some(done_at);
+                                c.failures = 0;
+                                c.touched_at = done_at;
+                            }
+                            Err(_) => {
+                                c.limits.clear();
+                                c.loaded = false;
+                                c.loaded_at = None;
+                                c.failures += 1;
+                                c.retry_at = done_at + backoff(c.failures, timing.backoff_base, timing.backoff_cap);
+                            }
+                        }
+                    }
+                }
+                drop(st);
+                bg.wake.notify_one();
+            });
+            if spawned.is_err() {
+                let failed_at = Instant::now();
+                if let Some(c) = lock(&shared.state).limits.get_mut(&origin) {
+                    c.in_flight = false;
+                    if c.gen == req_gen {
+                        c.loaded = false;
+                        c.failures += 1;
+                        c.retry_at = failed_at + backoff(c.failures, timing.backoff_base, timing.backoff_cap);
+                    }
+                }
             }
         }
         state = lock(&shared.state);
@@ -1281,6 +1609,7 @@ mod tests {
             backoff_cap: Duration::from_millis(300),
             watch_ttl: Duration::from_millis(300),
             forget_after: Duration::from_secs(60),
+            limits_ttl: Duration::from_secs(60),
         }
     }
 
@@ -1844,5 +2173,490 @@ mod tests {
         let start = Instant::now();
         let r = fetch_json(&url, None, TOTAL_TIMEOUT);
         eprintln!("localhost to a 127.0.0.1-only server: {:?} after {:?}", r.map(|_| "ok"), start.elapsed());
+    }
+
+    #[test]
+    fn hardware_node_high_and_critical_limits_apply_to_its_temperature_sensors_only() {
+        let lhm = source_by_id("lhm").unwrap();
+        let base = LocalUrl::parse("http://127.0.0.1:8085").unwrap();
+        let sensor = |id: u32, text: &str, kind: &str, sid: &str, value: &str| {
+            serde_json::json!({
+                "id": id, "Text": text, "Min": value, "Value": value, "Max": value, "SensorId": sid,
+                "Type": kind, "RawMin": value, "RawValue": value, "RawMax": value, "Children": []
+            })
+        };
+        let tree = serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [
+                    {
+                        "id": 2, "Text": "DIMM #1", "HardwareId": "/memory/dimm/1",
+                        "Children": [
+                            { "id": 3, "Text": "Temperatures", "Children": [
+                                sensor(4, "Thermal Sensor", "Temperature", "/memory/dimm/1/temperature/0", "42.5 °C"),
+                                sensor(5, "Thermal Sensor High Limit", "Temperature", "/memory/dimm/1/temperature/1", "55.0 °C"),
+                                sensor(6, "Thermal Sensor Critical High Limit", "Temperature", "/memory/dimm/1/temperature/2", "85.0 °C"),
+                                sensor(7, "Thermal Sensor Low Limit", "Temperature", "/memory/dimm/1/temperature/3", "0.0 °C"),
+                            ]},
+                            { "id": 8, "Text": "Voltages", "Children": [
+                                sensor(9, "VDD", "Voltage", "/memory/dimm/1/voltage/0", "1.350 V"),
+                            ]}
+                        ]
+                    },
+                    {
+                        // Only High Limit, no Critical High Limit -> ignored
+                        "id": 10, "Text": "DIMM #2", "HardwareId": "/memory/dimm/2",
+                        "Children": [{ "id": 11, "Text": "Temperatures", "Children": [
+                            sensor(12, "Thermal Sensor", "Temperature", "/memory/dimm/2/temperature/0", "41.0 °C"),
+                            sensor(13, "Thermal Sensor High Limit", "Temperature", "/memory/dimm/2/temperature/1", "55.0 °C"),
+                        ]}]
+                    },
+                    {
+                        // Inverted limits (warn >= crit) -> ignored
+                        "id": 14, "Text": "DIMM #3", "HardwareId": "/memory/dimm/3",
+                        "Children": [{ "id": 15, "Text": "Temperatures", "Children": [
+                            sensor(16, "Thermal Sensor", "Temperature", "/memory/dimm/3/temperature/0", "41.0 °C"),
+                            sensor(17, "Thermal Sensor High Limit", "Temperature", "/memory/dimm/3/temperature/1", "90.0 °C"),
+                            sensor(18, "Thermal Sensor Critical High Limit", "Temperature", "/memory/dimm/3/temperature/2", "85.0 °C"),
+                        ]}]
+                    }
+                ]
+            }]
+        });
+        let items = list_items(lhm, lhm.list.as_ref().unwrap(), &base, &tree);
+        let lim = |sid: &str| items.iter().find(|i| i.id == sid).unwrap().limits;
+        assert_eq!(lim("/memory/dimm/1/temperature/0"), Some([55.0, 85.0]));
+        assert_eq!(lim("/memory/dimm/1/temperature/1"), None);
+        assert_eq!(lim("/memory/dimm/1/temperature/2"), None);
+        assert_eq!(lim("/memory/dimm/1/voltage/0"), None);
+        assert_eq!(lim("/memory/dimm/2/temperature/0"), None);
+        assert_eq!(lim("/memory/dimm/3/temperature/0"), None);
+    }
+
+    #[test]
+    fn runtime_values_attach_lhm_hardware_limits_without_probing_first() {
+        let tree = serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [{
+                    "id": 2, "Text": "DIMM #1", "HardwareId": "/memory/dimm/1",
+                    "Children": [{ "id": 3, "Text": "Temperatures", "Children": [
+                        { "id": 4, "Text": "Thermal Sensor", "SensorId": "/memory/dimm/1/temperature/0", "Type": "Temperature", "Value": "58.0 °C", "Children": [] },
+                        { "id": 5, "Text": "Thermal Sensor High Limit", "SensorId": "/memory/dimm/1/temperature/1", "Type": "Temperature", "Value": "55.0 °C", "Children": [] },
+                        { "id": 6, "Text": "Thermal Sensor Critical High Limit", "SensorId": "/memory/dimm/1/temperature/2", "Type": "Temperature", "Value": "85.0 °C", "Children": [] },
+                    ]}]
+                }]
+            }]
+        });
+        let mock = Mock::start("127.0.0.1:0", move |path| match path {
+            "/data.json" => Reply::Json(200, tree.to_string()),
+            p if p.starts_with("/Sensor?action=Get&id=/memory/dimm/1/temperature/0") => {
+                Reply::Json(200, r#"{"value": 58.0}"#.into())
+            }
+            _ => Reply::Json(404, "{}".into()),
+        })
+        .unwrap();
+        let svc = DataService::start_with(fast(), None);
+        let targets = [DataTarget {
+            url: mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"),
+            pointer: "/value".into(),
+            interval_ms: Some(50),
+            source: Some("lhm".into()),
+        }];
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while (last[0].status != Status::Ok || last[0].limits.is_none()) && start.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].status, Status::Ok);
+        assert_eq!(last[0].value, Some(Scalar::Number(58.0)));
+        assert_eq!(last[0].limits, Some([55.0, 85.0]));
+        assert_eq!(mock.hits("/data.json"), 1, "list fetched once per origin");
+    }
+
+    fn dimm_tree(warn: f64, crit: f64) -> String {
+        serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [{
+                    "id": 2, "Text": "DIMM #1", "HardwareId": "/memory/dimm/1",
+                    "Children": [{ "id": 3, "Text": "Temperatures", "Children": [
+                        { "id": 4, "Text": "Thermal Sensor", "SensorId": "/memory/dimm/1/temperature/0", "Type": "Temperature", "Value": "58.0 °C", "Children": [] },
+                        { "id": 5, "Text": "Thermal Sensor High Limit", "SensorId": "/memory/dimm/1/temperature/1", "Type": "Temperature", "Value": format!("{warn:.1} °C"), "Children": [] },
+                        { "id": 6, "Text": "Thermal Sensor Critical High Limit", "SensorId": "/memory/dimm/1/temperature/2", "Type": "Temperature", "Value": format!("{crit:.1} °C"), "Children": [] },
+                    ]}]
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    // C-01: failed /data.json retries with backoff instead of locking loaded=true, and a failed
+    // refresh clears stale limits rather than keeping old values.
+    #[test]
+    fn limits_retry_after_temporary_failure_and_clear_stale_limits_on_refresh_failure() {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=500, 1=55/85, 2=500, 3=60/90
+        let m = Arc::clone(&mode);
+        let mock = Mock::start("127.0.0.1:0", move |path| match path {
+            "/data.json" => match m.load(std::sync::atomic::Ordering::SeqCst) {
+                0 | 2 => Reply::Json(500, "{}".into()),
+                1 => Reply::Json(200, dimm_tree(55.0, 85.0)),
+                _ => Reply::Json(200, dimm_tree(60.0, 90.0)),
+            },
+            p if p.starts_with("/Sensor?action=Get&id=/memory/dimm/1/temperature/0") => {
+                Reply::Json(200, r#"{"value": 58.0}"#.into())
+            }
+            _ => Reply::Json(404, "{}".into()),
+        })
+        .unwrap();
+        let svc = DataService::start_with(Timing { watch_ttl: Duration::from_secs(5), ..fast() }, None);
+        let targets = [DataTarget {
+            url: mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"),
+            pointer: "/value".into(),
+            interval_ms: Some(50),
+            source: Some("lhm".into()),
+        }];
+
+        // First /data.json fails with 500 -> value ok, limits None
+        let start = Instant::now();
+        while mock.hits("/data.json") < 1 && start.elapsed() < Duration::from_secs(3) {
+            svc.values(&targets);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mock.hits("/data.json") >= 1);
+        assert_eq!(svc.values(&targets)[0].limits, None);
+
+        // Server recovers -> backoff retry loads [55, 85]
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while last[0].limits != Some([55.0, 85.0]) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].limits, Some([55.0, 85.0]));
+
+        // Simulate disconnect invalidation while /data.json fails -> stale [55, 85] must clear
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let before_fail = mock.hits("/data.json");
+        let now = Instant::now();
+        for c in lock(&svc.shared.state).limits.values_mut() {
+            c.invalidate(now);
+        }
+        svc.shared.wake.notify_one();
+        let start = Instant::now();
+        while mock.hits("/data.json") <= before_fail && start.elapsed() < Duration::from_secs(3) {
+            svc.values(&targets);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(svc.values(&targets)[0].limits, None);
+
+        // Recover with new limits [60, 90] -> retry loads updated limits
+        mode.store(3, std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while last[0].limits != Some([60.0, 90.0]) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].limits, Some([60.0, 90.0]));
+    }
+
+    // C-01 (iii) & (iv): in-flight limit fetch from an older generation is ignored when
+    // set_credentials invalidates the cache mid-flight, and 401 value errors skip /data.json.
+    #[test]
+    fn in_flight_limit_fetch_discards_stale_result_after_set_credentials() {
+        let dir = test_dir("limits_race");
+        let saw_first_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_first_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = Arc::clone(&saw_first_list);
+        let rel = Arc::clone(&release_first_list);
+        let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_flag = Arc::clone(&authed);
+        let mock = Mock::start("127.0.0.1:0", move |path| match path {
+            "/data.json" => {
+                if !saw.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // First fetch blocks until set_credentials runs, then returns stale 55/85
+                    let wait_start = Instant::now();
+                    while !rel.load(std::sync::atomic::Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(3) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Reply::Json(200, dimm_tree(55.0, 85.0))
+                } else {
+                    auth_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Reply::Json(200, dimm_tree(60.0, 90.0))
+                }
+            }
+            p if p.starts_with("/Sensor?action=Get&id=/memory/dimm/1/temperature/0") => {
+                Reply::Json(200, r#"{"value": 58.0}"#.into())
+            }
+            _ => Reply::Json(404, "{}".into()),
+        })
+        .unwrap();
+        let svc = DataService::start_with(Timing { watch_ttl: Duration::from_secs(5), ..fast() }, Some(dir.clone()));
+        let targets = [DataTarget {
+            url: mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"),
+            pointer: "/value".into(),
+            interval_ms: Some(50),
+            source: Some("lhm".into()),
+        }];
+
+        // Wait until first /data.json request is in-flight
+        let start = Instant::now();
+        while !saw_first_list.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            svc.values(&targets);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_first_list.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Invalidate mid-flight via set_credentials, then release the old in-flight response
+        svc.set_credentials(mock.port, "u", "p").unwrap();
+        release_first_list.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Fresh generation must run and land [60, 90], never stuck on the stale [55, 85]
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while last[0].limits != Some([60.0, 90.0]) && start.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].limits, Some([60.0, 90.0]));
+        assert!(authed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // C-01 (iv): while the server refuses with 401, /data.json is not fetched until auth succeeds.
+    #[test]
+    fn limits_wait_while_server_returns_auth_required() {
+        let mock = Mock::start("127.0.0.1:0", |_| Reply::Json(401, "{}".into())).unwrap();
+        let svc = DataService::start_with(fast(), None);
+        let targets = [DataTarget {
+            url: mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"),
+            pointer: "/value".into(),
+            interval_ms: Some(50),
+            source: Some("lhm".into()),
+        }];
+        let out = settle(&svc, &targets, Duration::from_secs(2));
+        assert_eq!(out[0].status, Status::Auth);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(mock.hits("/data.json"), 0);
+    }
+
+    // C-05: Fahrenheit limits (°F) and nodes with an empty HardwareId are never extracted or applied.
+    #[test]
+    fn fahrenheit_limits_and_empty_hardware_id_are_ignored() {
+        let lhm = source_by_id("lhm").unwrap();
+        let base = LocalUrl::parse("http://127.0.0.1:8085").unwrap();
+        let sensor = |id: u32, text: &str, sid: &str, value: &str| {
+            serde_json::json!({
+                "id": id, "Text": text, "SensorId": sid, "Type": "Temperature", "Value": value, "Children": []
+            })
+        };
+        let tree = serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [
+                    {
+                        "id": 2, "Text": "DIMM F", "HardwareId": "/memory/dimm/f",
+                        "Children": [{ "id": 3, "Text": "Temperatures", "Children": [
+                            sensor(4, "Thermal Sensor", "/memory/dimm/f/temperature/0", "110.0 °F"),
+                            sensor(5, "Thermal Sensor High Limit", "/memory/dimm/f/temperature/1", "131.0 °F"),
+                            sensor(6, "Thermal Sensor Critical High Limit", "/memory/dimm/f/temperature/2", "185.0 °F"),
+                        ]}]
+                    },
+                    {
+                        // Missing / empty HardwareId must not pool unrelated sensors together
+                        "id": 7, "Text": "Loose Node", "HardwareId": "",
+                        "Children": [{ "id": 8, "Text": "Temperatures", "Children": [
+                            sensor(9, "Thermal Sensor", "/loose/temperature/0", "50.0 °C"),
+                            sensor(10, "Thermal Sensor High Limit", "/loose/temperature/1", "55.0 °C"),
+                            sensor(11, "Thermal Sensor Critical High Limit", "/loose/temperature/2", "85.0 °C"),
+                        ]}]
+                    }
+                ]
+            }]
+        });
+        let items = list_items(lhm, lhm.list.as_ref().unwrap(), &base, &tree);
+        assert_eq!(items.iter().find(|i| i.id == "/memory/dimm/f/temperature/0").unwrap().limits, None);
+        assert_eq!(items.iter().find(|i| i.id == "/loose/temperature/0").unwrap().limits, None);
+    }
+
+    // NVMe drives report limits as "Warning Temperature" / "Critical Temperature" (LHM 0.9.6),
+    // shaped like the live dump of a Samsung T7 (51/55 °C) and a WD SN850X (89/93 °C).
+    #[test]
+    fn nvme_warning_and_critical_temperature_apply_as_limits() {
+        let lhm = source_by_id("lhm").unwrap();
+        let base = LocalUrl::parse("http://127.0.0.1:8085").unwrap();
+        let sensor = |id: u32, text: &str, sid: &str, value: &str| {
+            serde_json::json!({
+                "id": id, "Text": text, "SensorId": sid, "Type": "Temperature", "Value": value, "Children": []
+            })
+        };
+        let tree = serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [
+                    {
+                        "id": 2, "Text": "Samsung Portable SSD T7", "HardwareId": "/nvme/5",
+                        "Children": [{ "id": 3, "Text": "Temperatures", "Children": [
+                            sensor(4, "Composite Temperature", "/nvme/5/temperature/0", "54.0 °C"),
+                            sensor(5, "Warning Temperature", "/nvme/5/temperature/10", "51.0 °C"),
+                            sensor(6, "Critical Temperature", "/nvme/5/temperature/11", "55.0 °C"),
+                        ]}]
+                    },
+                    {
+                        "id": 7, "Text": "WD_BLACK SN850X 2000GB", "HardwareId": "/nvme/3",
+                        "Children": [{ "id": 8, "Text": "Temperatures", "Children": [
+                            sensor(9, "Composite Temperature", "/nvme/3/temperature/0", "48.0 °C"),
+                            sensor(10, "Temperature #1", "/nvme/3/temperature/1", "43.9 °C"),
+                            sensor(11, "Warning Temperature", "/nvme/3/temperature/10", "89.0 °C"),
+                            sensor(12, "Critical Temperature", "/nvme/3/temperature/11", "93.0 °C"),
+                        ]}]
+                    },
+                    {
+                        // Warning only -> ignored
+                        "id": 13, "Text": "NVMe W", "HardwareId": "/nvme/6",
+                        "Children": [{ "id": 14, "Text": "Temperatures", "Children": [
+                            sensor(15, "Composite Temperature", "/nvme/6/temperature/0", "40.0 °C"),
+                            sensor(16, "Warning Temperature", "/nvme/6/temperature/10", "80.0 °C"),
+                        ]}]
+                    },
+                    {
+                        // Inverted (warn >= crit) and °F -> ignored
+                        "id": 17, "Text": "NVMe X", "HardwareId": "/nvme/7",
+                        "Children": [{ "id": 18, "Text": "Temperatures", "Children": [
+                            sensor(19, "Composite Temperature", "/nvme/7/temperature/0", "40.0 °C"),
+                            sensor(20, "Warning Temperature", "/nvme/7/temperature/10", "90.0 °C"),
+                            sensor(21, "Critical Temperature", "/nvme/7/temperature/11", "85.0 °C"),
+                        ]}]
+                    },
+                    {
+                        "id": 22, "Text": "NVMe F", "HardwareId": "/nvme/8",
+                        "Children": [{ "id": 23, "Text": "Temperatures", "Children": [
+                            sensor(24, "Composite Temperature", "/nvme/8/temperature/0", "110.0 °F"),
+                            sensor(25, "Warning Temperature", "/nvme/8/temperature/10", "185.0 °F"),
+                            sensor(26, "Critical Temperature", "/nvme/8/temperature/11", "190.0 °F"),
+                        ]}]
+                    }
+                ]
+            }]
+        });
+        let items = list_items(lhm, lhm.list.as_ref().unwrap(), &base, &tree);
+        let lim = |sid: &str| items.iter().find(|i| i.id == sid).unwrap().limits;
+        assert_eq!(lim("/nvme/5/temperature/0"), Some([51.0, 55.0]));
+        assert_eq!(lim("/nvme/3/temperature/0"), Some([89.0, 93.0]));
+        assert_eq!(lim("/nvme/3/temperature/1"), Some([89.0, 93.0]));
+        // The limit sensors themselves get no limits
+        assert_eq!(lim("/nvme/5/temperature/10"), None);
+        assert_eq!(lim("/nvme/5/temperature/11"), None);
+        assert_eq!(lim("/nvme/6/temperature/0"), None);
+        assert_eq!(lim("/nvme/7/temperature/0"), None);
+        assert_eq!(lim("/nvme/8/temperature/0"), None);
+    }
+
+    // A node with both shapes uses High Limit / Critical High Limit; the NVMe shape is the
+    // fallback when the High Limit pair is incomplete.
+    #[test]
+    fn high_limit_pair_wins_over_warning_critical_on_the_same_node() {
+        let lhm = source_by_id("lhm").unwrap();
+        let base = LocalUrl::parse("http://127.0.0.1:8085").unwrap();
+        let sensor = |id: u32, text: &str, sid: &str, value: &str| {
+            serde_json::json!({
+                "id": id, "Text": text, "SensorId": sid, "Type": "Temperature", "Value": value, "Children": []
+            })
+        };
+        let tree = serde_json::json!({
+            "id": 0, "Text": "Sensor", "Children": [{
+                "id": 1, "Text": "TEST-PC", "Children": [
+                    {
+                        "id": 2, "Text": "Both", "HardwareId": "/both/0",
+                        "Children": [{ "id": 3, "Text": "Temperatures", "Children": [
+                            sensor(4, "Warning Temperature", "/both/0/temperature/10", "80.0 °C"),
+                            sensor(5, "Critical Temperature", "/both/0/temperature/11", "84.0 °C"),
+                            sensor(6, "Temperature", "/both/0/temperature/0", "50.0 °C"),
+                            sensor(7, "Thermal Sensor High Limit", "/both/0/temperature/1", "55.0 °C"),
+                            sensor(8, "Thermal Sensor Critical High Limit", "/both/0/temperature/2", "85.0 °C"),
+                        ]}]
+                    },
+                    {
+                        "id": 9, "Text": "Half", "HardwareId": "/half/0",
+                        "Children": [{ "id": 10, "Text": "Temperatures", "Children": [
+                            sensor(11, "Temperature", "/half/0/temperature/0", "50.0 °C"),
+                            sensor(12, "Thermal Sensor High Limit", "/half/0/temperature/1", "55.0 °C"),
+                            sensor(13, "Warning Temperature", "/half/0/temperature/10", "80.0 °C"),
+                            sensor(14, "Critical Temperature", "/half/0/temperature/11", "84.0 °C"),
+                        ]}]
+                    }
+                ]
+            }]
+        });
+        let items = list_items(lhm, lhm.list.as_ref().unwrap(), &base, &tree);
+        let lim = |sid: &str| items.iter().find(|i| i.id == sid).unwrap().limits;
+        assert_eq!(lim("/both/0/temperature/0"), Some([55.0, 85.0]));
+        assert_eq!(lim("/half/0/temperature/0"), Some([80.0, 84.0]));
+    }
+
+    // C-08: probe_source cache survives worker sweeps when no active tile watches that origin.
+    #[test]
+    fn probe_source_limits_survive_worker_ticks_without_watched_tiles() {
+        let mock = Mock::start("127.0.0.1:0", move |path| match path {
+            "/data.json" => Reply::Json(200, dimm_tree(55.0, 85.0)),
+            p if p.starts_with("/Sensor?action=Get&id=/memory/dimm/1/temperature/0") => {
+                Reply::Json(200, r#"{"value": 58.0}"#.into())
+            }
+            _ => Reply::Json(404, "{}".into()),
+        })
+        .unwrap();
+        let svc = DataService::start_with(fast(), None);
+        let probe = svc.probe_source("lhm", &format!("http://127.0.0.1:{}", mock.port));
+        assert_eq!(probe.status, Status::Ok);
+        // Wake worker with an unrelated sweep so retain() runs while no tile watches mock.port
+        svc.shared.wake.notify_one();
+        thread::sleep(Duration::from_millis(120));
+        let v = svc.test_url(&mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"), "/value", Some("lhm"));
+        assert_eq!(v.status, Status::Ok);
+        assert_eq!(v.limits, Some([55.0, 85.0]));
+        assert_eq!(mock.hits("/data.json"), 1);
+    }
+
+    // C-07: limits refresh after limits_ttl even when no disconnect occurred.
+    #[test]
+    fn limits_refresh_after_ttl_without_disconnect() {
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let ph = Arc::clone(&phase);
+        let mock = Mock::start("127.0.0.1:0", move |path| match path {
+            "/data.json" => {
+                if ph.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Reply::Json(200, dimm_tree(55.0, 85.0))
+                } else {
+                    Reply::Json(200, dimm_tree(60.0, 90.0))
+                }
+            }
+            p if p.starts_with("/Sensor?action=Get&id=/memory/dimm/1/temperature/0") => {
+                Reply::Json(200, r#"{"value": 58.0}"#.into())
+            }
+            _ => Reply::Json(404, "{}".into()),
+        })
+        .unwrap();
+        let svc = DataService::start_with(
+            Timing { limits_ttl: Duration::from_millis(180), watch_ttl: Duration::from_secs(5), ..fast() },
+            None,
+        );
+        let targets = [DataTarget {
+            url: mock.url("/Sensor?action=Get&id=/memory/dimm/1/temperature/0"),
+            pointer: "/value".into(),
+            interval_ms: Some(50),
+            source: Some("lhm".into()),
+        }];
+        let start = Instant::now();
+        let mut last = svc.values(&targets);
+        while last[0].limits != Some([55.0, 85.0]) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].limits, Some([55.0, 85.0]));
+        phase.store(1, std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        while last[0].limits != Some([60.0, 90.0]) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+            last = svc.values(&targets);
+        }
+        assert_eq!(last[0].limits, Some([60.0, 90.0]));
     }
 }

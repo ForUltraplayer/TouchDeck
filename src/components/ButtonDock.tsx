@@ -212,7 +212,7 @@ export const PRESET_BUTTONS: PresetDef[] = [
     item: {
       showLabel: true,
       fontSize: 13,
-      textColor: "#FFFFFF",
+      textColor: "",
       bgColor: null,
       bgOpacity: null,
       iconPath: null,
@@ -225,7 +225,7 @@ export const PRESET_BUTTONS: PresetDef[] = [
     item: {
       showLabel: true,
       fontSize: 13,
-      textColor: "#FFFFFF",
+      textColor: "",
       bgColor: null,
       bgOpacity: null,
       iconPath: null,

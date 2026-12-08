@@ -190,6 +190,8 @@ body,
   align-items: center;
   justify-content: center;
   gap: 6px;
+  font-family: inherit;
+  overflow: hidden;
   cursor: pointer;
   transition: transform 0.12s ease, box-shadow 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
   outline: none;
@@ -309,8 +311,10 @@ body,
 }
 
 .tile-label {
+  display: block;
+  width: 100%;
   max-width: 100%;
-  padding: 0 4px;
+  padding: 0 2px;
   font-weight: 600;
   line-height: 1.15;
   text-align: center;
@@ -319,6 +323,30 @@ body,
   text-overflow: ellipsis;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
   pointer-events: none;
+}
+
+.tile-label.tile-label-wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.tile:has(.tile-label-wrap) {
+  gap: 4px;
+  padding: 6px 6px;
+}
+
+.tile-has-mini-title {
+  padding-bottom: 15px;
+}
+
+.tile-has-folder-count {
+  padding: 4px 6px 19px;
+  gap: 2px;
 }
 
 .vol-badge {
@@ -401,14 +429,26 @@ body,
   justify-content: center;
   gap: 3px;
   width: 100%;
-  padding: 0 6px;
+  height: 100%;
+  min-height: 0;
+  padding: 0 2px;
   pointer-events: none;
+}
+
+.widget-box-compact {
+  gap: 1px;
 }
 
 .widget-main {
   font-weight: 700;
   color: #f8fafc;
   letter-spacing: -0.02em;
+  width: 100%;
+  max-width: 100%;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .widget-sub {
@@ -417,15 +457,20 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  width: 100%;
   max-width: 100%;
+  text-align: center;
 }
 
 .widget-stat-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 86%;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
   font-size: 12px;
+  line-height: 1.15;
 }
 
 .widget-stats-list {
@@ -433,6 +478,7 @@ body,
   flex-direction: column;
   align-items: center;
   width: 100%;
+  min-width: 0;
   gap: 4px;
 }
 
@@ -442,7 +488,23 @@ body,
 
 .widget-stats-dense .widget-stat-row {
   font-size: 10.5px;
-  width: 90%;
+  width: 100%;
+}
+
+/* 1-2 row hardware tiles stack label over value when side-by-side overflows even at minimum size */
+.widget-stat-row-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+.widget-stat-row-stacked .widget-k {
+  text-align: left;
+}
+
+.widget-stat-row-stacked .widget-v {
+  text-align: right;
+  align-self: flex-end;
 }
 
 .metric-grid {
@@ -454,11 +516,31 @@ body,
 .widget-k {
   color: #94a3b8;
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.widget-k.widget-k-wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 .widget-v {
-  color: #34d399;
+  color: #f1f5f9;
   font-weight: 700;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .widget-stock-change {
@@ -467,7 +549,9 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  width: 100%;
   max-width: 100%;
+  text-align: center;
 }
 
 .widget-stock-error {
@@ -535,7 +619,12 @@ body,
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  width: 100%;
   font-size: 11px;
+  line-height: 1.25;
+  text-align: center;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
   color: #cbd5e1;
 }
 
@@ -548,11 +637,13 @@ body,
    tile is too narrow, leaving the key alone (the tooltip still names the status). */
 .widget-stat-auth .widget-k {
   flex-shrink: 0;
+  max-width: calc(100% - 19px);
   white-space: nowrap;
 }
 
 .widget-v-auth {
   display: inline-flex;
+  flex-shrink: 1;
   flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
@@ -1122,11 +1213,45 @@ body,
   font-size: 11px;
   font-weight: 600;
   color: #f1f5f9;
+  line-height: 1.2;
   text-align: center;
+  width: 100%;
   max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.fit-text-wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.data-row-auto-color {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.state-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
 }
 
 .color-picker {
@@ -1616,7 +1741,7 @@ button.folder-crumb:hover {
 /* Number of tiles inside a folder tile, bottom right (the user badge sits top right) */
 .tile-folder-count {
   position: absolute;
-  bottom: 5px;
+  bottom: 4px;
   right: 7px;
   min-width: 16px;
   padding: 0 4px;
@@ -1626,7 +1751,7 @@ button.folder-crumb:hover {
   color: var(--deck-folder-text);
   font-size: 9.5px;
   font-weight: 700;
-  line-height: 14px;
+  line-height: 13px;
   text-align: center;
   pointer-events: none;
 }
@@ -1672,7 +1797,6 @@ button.folder-crumb:hover {
 .modal-layer .modal-card {
   opacity: 0;
   transform: scale(0.95) translateY(8px);
-  will-change: transform, opacity;
   transition:
     transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.18s ease;
@@ -1680,7 +1804,8 @@ button.folder-crumb:hover {
 
 .modal-layer-visible .modal-card {
   opacity: 1;
-  transform: scale(1) translateY(0);
+  transform: none;
+  will-change: auto;
 }
 
 .modal-backdrop {
@@ -2103,7 +2228,15 @@ input[type="range"] {
   flex: none;
   width: 96px;
   height: 96px;
+  position: relative;
   pointer-events: none;
+}
+
+.editor-preview-scale {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
 }
 
 .editor-top-main {

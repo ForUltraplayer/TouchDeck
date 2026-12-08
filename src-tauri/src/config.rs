@@ -131,6 +131,9 @@ const KNOWN_ACTION_TYPES: &[&str] = &[
 /// inside serde_json's recursion limit (128); without one a deep file would fail to parse and
 /// reset. src/deckFolder.ts holds the same number (checked by tests/deckFolder.test.ts).
 pub const MAX_FOLDER_DEPTH: usize = 20;
+// Schema version: v1 (<= 0.4.0) stored unused "#FFFFFF" on sys_stats tiles; v2 (0.4.1+)
+// migrates those once to "" (default grey #94A3B8) so later explicit white picks stay white.
+const CURRENT_CONFIG_VERSION: u32 = 2;
 const KNOWN_WIDGET_KINDS: &[&str] = &["clock", "sys_stats", "now_playing", "stock", "data"];
 
 fn is_unknown_action(raw: &serde_json::Value) -> bool {
@@ -503,7 +506,7 @@ impl Default for DeckConfig {
                 label: t(Text::LabelSystem).into(),
                 show_label: true,
                 font_size: 13,
-                text_color: "#FFFFFF".into(),
+                text_color: String::new(),
                 bg_color: None,
                 bg_opacity: None,
                 icon_path: None,
@@ -542,7 +545,7 @@ impl Default for DeckConfig {
         );
 
         Self {
-            version: 1,
+            version: CURRENT_CONFIG_VERSION,
             window: WindowConfig {
                 x: None,
                 y: None,
@@ -657,6 +660,32 @@ fn limit_folder_depth(cfg: &mut DeckConfig) {
     }
 }
 
+// One-time v1 -> v2 migration: v0.4.0 and earlier initialized sys_stats tiles with unused
+// "#FFFFFF" textColor. Clear it to "" so titles keep the v0.4.0 grey (#94A3B8) default; a user
+// who explicitly picks white in v0.4.1+ saves under version 2 and keeps "#FFFFFF".
+fn migrate_v1_sys_stats_title_color(cfg: &mut DeckConfig) {
+    fn visit(item: &mut ButtonItem) {
+        match &mut item.action {
+            ButtonAction::Widget { kind, .. } if kind == "sys_stats" => {
+                let c = item.text_color.trim();
+                if c.eq_ignore_ascii_case("#FFFFFF") || c.eq_ignore_ascii_case("#FFF") {
+                    item.text_color.clear();
+                }
+            }
+            ButtonAction::DeckFolder { slots, .. } => slots.values_mut().for_each(visit),
+            _ => {}
+        }
+    }
+    if cfg.version < CURRENT_CONFIG_VERSION {
+        cfg.pages
+            .iter_mut()
+            .flat_map(|p| p.slots.values_mut())
+            .chain(cfg.vault.iter_mut())
+            .for_each(visit);
+        cfg.version = CURRENT_CONFIG_VERSION;
+    }
+}
+
 fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg.grid.columns = cfg.grid.columns.clamp(2, 10);
     cfg.grid.rows = cfg.grid.rows.clamp(1, 8);
@@ -671,6 +700,7 @@ fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
         .language
         .filter(|code| i18n::Lang::from_code(code).is_some());
     limit_folder_depth(&mut cfg);
+    migrate_v1_sys_stats_title_color(&mut cfg);
     cfg
 }
 
@@ -840,15 +870,25 @@ fn load_or_recover_config_in(dir: &Path) -> Result<(DeckConfig, Option<String>),
     };
     match serde_json::from_slice::<DeckConfig>(&bytes) {
         Ok(mut cfg) => {
-            if cfg.discord.has_secrets() {
+            let had_secrets = cfg.discord.has_secrets();
+            let migrated = cfg.version < CURRENT_CONFIG_VERSION;
+            if had_secrets {
                 // config.json from before the encrypted store: move the plaintext secrets
                 // into it and rewrite config.json without them. On failure the file stays
                 // as it was and the secrets are still used from memory.
+                let cfg = sanitize_config(cfg);
                 let _ = save_config_to_dir(dir, &cfg);
-            } else {
-                fill_discord_secrets(dir, &mut cfg.discord);
+                return Ok((cfg, None));
             }
-            Ok((sanitize_config(cfg), None))
+            fill_discord_secrets(dir, &mut cfg.discord);
+            let cfg = sanitize_config(cfg);
+            if migrated {
+                // Persist the v1 -> v2 schema bump without touching discord_secrets.dat.
+                if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                    let _ = write_file_atomic(dir, "config.json", json.as_bytes());
+                }
+            }
+            Ok((cfg, None))
         }
         Err(_) => {
             let bak_path = write_config_backup(dir, "corrupt", &strip_backup_secrets(&bytes))
@@ -1779,9 +1819,12 @@ mod tests {
     #[test]
     fn a_config_written_by_0_3_6_loads_and_saves_unchanged() {
         // The shape 0.3.6 writes: version 1, no folders, a data tile, a tile of a type 0.3.6 kept
-        // as unknown, and a page tile. 0.4.0 must neither change nor reset any of it.
+        // as unknown, and a page tile. 0.4.1 bumps version 1 -> 2 and migrates only the unused
+        // "#FFFFFF" textColor on sys_stats tiles to ""; every other tile stays identical.
         let dir = test_dir("from_0_3_6");
         let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["version"] = 1.into();
+        json["pages"][1]["slots"]["8"]["textColor"] = "#FFFFFF".into();
         json["pages"][0]["slots"]["0"] = slot("a", serde_json::json!({
             "type": "app", "exe": "C:\\Windows\\notepad.exe", "args": "", "workDir": "", "procName": "notepad",
             "classHint": "", "titleHint": "", "toggleMinimize": false
@@ -1796,9 +1839,55 @@ mod tests {
 
         let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
         assert!(notice.is_none());
+        assert_eq!(cfg.version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.pages[1].slots["8"].text_color, "");
         save_config_to_dir(&dir, &cfg).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved, json);
+        let mut expected = json;
+        expected["version"] = CURRENT_CONFIG_VERSION.into();
+        expected["pages"][1]["slots"]["8"]["textColor"] = "".into();
+        assert_eq!(saved, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sys_stats_white_text_color_migrates_once_and_keeps_later_white_choice() {
+        let dir = test_dir("sys_stats_migration");
+        let sys_action = serde_json::json!({ "type": "widget", "kind": "sys_stats", "metrics": ["cpu_pct", "ram_pct"] });
+        let mut custom_sys = slot("s-custom", sys_action.clone());
+        custom_sys["textColor"] = "#38BDF8".into();
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["version"] = 1.into();
+        json["pages"][0]["slots"]["0"] = slot("s-white", sys_action.clone());
+        json["pages"][0]["slots"]["1"] = custom_sys;
+        json["pages"][0]["slots"]["2"] = slot("u-white", serde_json::json!({ "type": "url", "url": "https://a.b" }));
+        json["pages"][0]["slots"]["3"] = slot("f", folder(serde_json::json!({ "0": slot("s-nested", sys_action.clone()) })));
+        json["vault"] = serde_json::json!([slot("s-vault", sys_action)]);
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        // First load migrates v1 -> v2 and clears "#FFFFFF" on all sys_stats tiles (pages, folders, vault)
+        let (mut cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.pages[0].slots["0"].text_color, "");
+        assert_eq!(cfg.pages[0].slots["1"].text_color, "#38BDF8");
+        assert_eq!(cfg.pages[0].slots["2"].text_color, "#FFFFFF");
+        if let ButtonAction::DeckFolder { slots, .. } = &cfg.pages[0].slots["3"].action {
+            assert_eq!(slots["0"].text_color, "");
+        } else {
+            panic!("expected folder");
+        }
+        assert_eq!(cfg.vault[0].text_color, "");
+
+        // Migration was persisted on disk; user now picks white "#FFFFFF" on a v2 config and saves
+        cfg.pages[0].slots.get_mut("0").unwrap().text_color = "#FFFFFF".into();
+        save_config_to_dir(&dir, &cfg).unwrap();
+
+        // Reloading v2 must keep the user's explicit white choice
+        let (reloaded, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(reloaded.version, 2);
+        assert_eq!(reloaded.pages[0].slots["0"].text_color, "#FFFFFF");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -54,6 +54,7 @@ import {
   type WidgetKindChoice,
 } from "../editorTabs";
 import { LANGUAGES, translate, useI18n, type TKey } from "../i18n";
+import { DEFAULT_TITLE_COLOR, STATE_COLORS } from "../metricColor";
 import type {
   AudioDeviceInfo,
   ButtonAction,
@@ -183,6 +184,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
   const [item, setItem] = useState<ButtonItem>(() =>
     initialItem ? structuredClone(initialItem) : DEFAULT_NEW_ITEM(t("editor.newButton"))
   );
+  // Tracks whether the user explicitly picked a title/text color in this session so switching a
+  // new or data tile onto basic hardware (sys_stats) defaults to grey ("") instead of "#FFFFFF".
+  const [textColorTouched, setTextColorTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [recordingKey, setRecordingKey] = useState(false);
@@ -241,11 +245,17 @@ export const ButtonEditorModal: React.FC<Props> = ({
         ? (dataMode ?? dataSourceOf(widget.rows ?? [], dataSources[0]?.id ?? ""))
         : null;
 
+  const isUntouchedWhite = (color: string) => !textColorTouched && color.trim().toUpperCase() === "#FFFFFF";
+
   const applyHardwareSource = (next: string) => {
     if (!widget) return;
     setPendingSource(null);
     if (next !== BASIC_SOURCE) setDataMode(next);
-    setItem({ ...item, action: switchHardwareSource(widget, next) });
+    setItem({
+      ...item,
+      textColor: next === BASIC_SOURCE && isUntouchedWhite(item.textColor) ? "" : item.textColor,
+      action: switchHardwareSource(widget, next),
+    });
   };
 
   const pickHardwareSource = (next: string) => {
@@ -259,8 +269,15 @@ export const ButtonEditorModal: React.FC<Props> = ({
     setPendingSource(null);
     setPendingKind(null);
     const curMetrics = widget.metrics;
+    const nextTextColor =
+      nextKind === "sys_stats"
+        ? isUntouchedWhite(item.textColor)
+          ? ""
+          : item.textColor
+        : item.textColor || "#FFFFFF";
     setItem({
       ...item,
+      textColor: nextTextColor,
       action: {
         type: "widget",
         kind: nextKind,
@@ -299,17 +316,26 @@ export const ButtonEditorModal: React.FC<Props> = ({
 
   const setActionType = (type: ButtonAction["type"], kind: WidgetKindChoice = "clock") => {
     setPendingType(null);
+    // Leaving sys_stats (where "" means grey) restores "#FFFFFF" for regular tiles; entering
+    // sys_stats with untouched default "#FFFFFF" clears to "" so the title starts grey (#94A3B8).
+    const baseTextColor =
+      type === "widget" && kind === "sys_stats"
+        ? isUntouchedWhite(item.textColor)
+          ? ""
+          : item.textColor
+        : item.textColor || "#FFFFFF";
+    const base = baseTextColor === item.textColor ? item : { ...item, textColor: baseTextColor };
     switch (type) {
       case "deck_folder":
         setItem({
-          ...item,
-          label: isDefaultLabel(item.label) ? t("folder.newName") : item.label,
+          ...base,
+          label: isDefaultLabel(base.label) ? t("folder.newName") : base.label,
           action: { type: "deck_folder", slots: {} },
         });
         break;
       case "app":
         setItem({
-          ...item,
+          ...base,
           action: {
             type: "app",
             exe: "",
@@ -321,26 +347,26 @@ export const ButtonEditorModal: React.FC<Props> = ({
         });
         break;
       case "folder":
-        setItem({ ...item, action: { type: "folder", path: "" } });
+        setItem({ ...base, action: { type: "folder", path: "" } });
         break;
       case "url":
-        setItem({ ...item, action: { type: "url", url: "https://" } });
+        setItem({ ...base, action: { type: "url", url: "https://" } });
         break;
       case "volume":
         setItem({
-          ...item,
+          ...base,
           action: { type: "volume", command: "up", step: 5, target: "speaker" },
         });
         break;
       case "media":
-        setItem({ ...item, action: { type: "media", command: "play_pause" } });
+        setItem({ ...base, action: { type: "media", command: "play_pause" } });
         break;
       case "audio_device":
-        setItem({ ...item, action: { type: "audio_device", deviceId: null } });
+        setItem({ ...base, action: { type: "audio_device", deviceId: null } });
         break;
       case "hotkey":
         setItem({
-          ...item,
+          ...base,
           action: {
             type: "hotkey",
             keys: hotkeyText
@@ -352,7 +378,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
         break;
       case "multi":
         setItem({
-          ...item,
+          ...base,
           action: {
             type: "multi",
             steps: [{ action: { type: "url", url: "https://" }, delayMs: 200 }],
@@ -360,14 +386,14 @@ export const ButtonEditorModal: React.FC<Props> = ({
         });
         break;
       case "page":
-        setItem({ ...item, action: { type: "page", pageIndex: 0 } });
+        setItem({ ...base, action: { type: "page", pageIndex: 0 } });
         break;
       case "discord":
-        setItem({ ...item, action: { type: "discord", command: "mute" } });
+        setItem({ ...base, action: { type: "discord", command: "mute" } });
         break;
       case "widget":
         setItem({
-          ...item,
+          ...base,
           action: {
             type: "widget",
             kind,
@@ -1340,7 +1366,6 @@ export const ButtonEditorModal: React.FC<Props> = ({
               onChange={(action) => setItem({ ...item, action })}
               sources={dataSources}
               mode={hwSource ?? ""}
-              textColor={item.textColor || "#FFFFFF"}
               tab={shownTab}
             />
           )}
@@ -1411,13 +1436,48 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   />
                 </div>
                 <div>
-                  <label>{t("editor.textColor")}</label>
-                  <ColorPicker
-                    value={item.textColor}
-                    onChange={(c) => c && setItem({ ...item, textColor: c })}
-                  />
+                  {item.action.type === "widget" && item.action.kind === "sys_stats" ? (
+                    <>
+                      <label>{t("editor.metricTitleColor")}</label>
+                      <ColorPicker
+                        value={item.textColor || null}
+                        defaultSwatch={{ color: DEFAULT_TITLE_COLOR, title: t("data.rowColorDefault") }}
+                        onChange={(c) => {
+                          setTextColorTouched(true);
+                          setItem({ ...item, textColor: c ?? "" });
+                        }}
+                      />
+                    </>
+                  ) : item.action.type === "widget" && item.action.kind === "data" ? (
+                    <>
+                      <label>{t("editor.metricTitleColor")}</label>
+                      <div className="hint-text">{t("editor.dataColorHint")}</div>
+                    </>
+                  ) : (
+                    <>
+                      <label>{t("editor.textColor")}</label>
+                      <ColorPicker
+                        value={item.textColor || "#FFFFFF"}
+                        onChange={(c) => {
+                          if (!c) return;
+                          setTextColorTouched(true);
+                          setItem({ ...item, textColor: c });
+                        }}
+                      />
+                    </>
+                  )}
                 </div>
               </div>
+              {item.action.type === "widget" && item.action.kind === "sys_stats" && (
+                <div className="data-row-auto-color">
+                  <span className="state-dots" aria-hidden="true">
+                    <span className="state-dot" style={{ backgroundColor: STATE_COLORS.normal }} />
+                    <span className="state-dot" style={{ backgroundColor: STATE_COLORS.load }} />
+                    <span className="state-dot" style={{ backgroundColor: STATE_COLORS.high }} />
+                  </span>
+                  <span>{t("editor.valueColorAutoHint")}</span>
+                </div>
+              )}
 
               <div className="field-row">
                 <label className="check-pill">
