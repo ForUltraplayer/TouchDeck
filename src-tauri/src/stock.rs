@@ -1,7 +1,8 @@
 // @file stock.rs
-// @brief Stock quote tiles: stock, index, futures, exchange-rate and oil quotes from Naver
-//        Finance's unofficial APIs, Bitcoin and Ether from Upbit's public API, symbol search, the
-//        quote cache and the background worker that fetches each visible symbol once.
+// @brief Stock quote tiles: stock, index, KOSPI 200 futures and exchange-rate quotes from Naver
+//        Finance's unofficial APIs, Nasdaq 100 futures and WTI from Yahoo Finance's public chart
+//        API, Bitcoin and Ether from Upbit's public API, symbol search, the quote cache and the
+//        background worker that fetches each visible symbol once.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,10 +21,19 @@ const MARKET_INDEX_HOST: &str = "api.stock.naver.com";
 const SEARCH_HOST: &str = "ac.stock.naver.com";
 // Upbit's public quotation API (no key; 10 requests per second per IP for the ticker group).
 const UPBIT_HOST: &str = "api.upbit.com";
+// Yahoo Finance's public chart API (no key), for the CME Group futures Naver stopped serving
+// without a login (2026-12: NQcv1 answered empty datas, CLcv1 masked its change as "-").
+const YAHOO_HOST: &str = "query1.finance.yahoo.com";
+// Yahoo's chart meta carries no delay field. CME futures on Yahoo are taken as 10-minute delayed
+// quotes, as Naver's were [unverified: the market was closed when this was written].
+const YAHOO_DELAY_MINUTES: u32 = 10;
 const HTTPS_PORT: u16 = 443;
 const SEARCH_MAX_CHARS: usize = 50;
 
 const OPEN_INTERVAL: Duration = Duration::from_secs(10);
+// Yahoo's quotes are delayed and a weekday 1-minute chart body runs to about 50 KB, so its symbols
+// are polled once a minute, which is also the chart's bar size.
+const YAHOO_OPEN_INTERVAL: Duration = Duration::from_secs(60);
 const CLOSED_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const GLOBAL_BACKOFF_CAP: Duration = Duration::from_secs(10 * 60);
 const NOT_FOUND_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
@@ -90,10 +100,15 @@ impl Market {
             Market::Crypto => "crypto",
         }
     }
+
+    // CME Group futures, quoted from Yahoo Finance; search still finds them through Naver.
+    fn from_yahoo(self) -> bool {
+        matches!(self, Market::Ufut | Market::Energy)
+    }
 }
 
 // Index, futures, exchange-rate, oil and crypto symbols a tile can show, each checked against a
-// live response. Nasdaq 100 futures and WTI are 10-minute delayed quotes; the tile says so.
+// live response. Nasdaq 100 futures and WTI come from Yahoo as delayed quotes; the tile says so.
 const FIXED_SYMBOLS: &[(Market, &str)] = &[
     (Market::Kidx, "KOSPI"),
     (Market::Kidx, "KOSDAQ"),
@@ -141,7 +156,8 @@ impl Ticker {
     }
 
     // Naver keys US stocks and indices by Reuters code: NASDAQ tickers carry ".O", NYSE and
-    // NYSE American tickers are used as they are, US indices start with a dot.
+    // NYSE American tickers are used as they are, US indices start with a dot. Futures keep their
+    // Naver code here because the symbol search still matches its hits against it.
     fn reuters_code(&self) -> String {
         match self.market {
             Market::Nas => format!("{}.O", self.symbol),
@@ -163,8 +179,11 @@ impl Ticker {
             Market::Kidx | Market::Kfut => (QUOTE_HOST, format!("/api/realtime/domestic/index/{code}")),
             Market::Uidx => (QUOTE_HOST, format!("/api/realtime/worldstock/index/{code}")),
             Market::Fx => (MARKET_INDEX_HOST, format!("/marketindex/exchange/{code}")),
-            Market::Ufut => (QUOTE_HOST, format!("/api/realtime/worldstock/futures/{code}")),
-            Market::Energy => (MARKET_INDEX_HOST, format!("/marketindex/energy/{code}")),
+            // Yahoo's continuous front-month contract of a CME Group future: NQ=F, CL=F.
+            Market::Ufut | Market::Energy => (
+                YAHOO_HOST,
+                format!("/v8/finance/chart/{}?interval=1m&range=1d", percent_encode(&format!("{}=F", self.symbol))),
+            ),
             // Crypto tickers are fetched together; see fetch_crypto.
             Market::Crypto => (UPBIT_HOST, format!("/v1/ticker?markets={code}")),
         }
@@ -434,7 +453,8 @@ fn iso_micros(text: &str) -> Option<i64> {
 }
 
 // Exchange rates and energy come from the market index API: change without a Raw field, the
-// rate wrapped in `exchangeInfo`, energy at the top level.
+// rate wrapped in `exchangeInfo`, energy at the top level. Energy (CLcv1) is quoted from Yahoo now
+// that Naver masks its change without a login; its parsing stays for the captured responses.
 // For exchange rates `fullName` says "일본 JPY 100" where `name` only says "일본 JPY", so it is
 // preferred to keep the 100-yen basis visible; for oil `name` ("WTI") is the short one.
 fn parse_market_index(body: &Value, market: Market) -> Result<RawQuote, Failure> {
@@ -498,6 +518,65 @@ fn parse_upbit(body: &Value) -> Result<HashMap<String, Result<RawQuote, Failure>
             Some((symbol, quote))
         })
         .collect())
+}
+
+// Tile names of the Yahoo-quoted futures, as Naver named them (WTI as the preset list does);
+// any other symbol takes Yahoo's English short name.
+fn yahoo_name(symbol: &str) -> Option<&'static str> {
+    match symbol {
+        "NQ" => Some("나스닥 100 선물"),
+        "CL" => Some("WTI 유가"),
+        _ => None,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    // Adding 0.0 turns a rounded -0.0 into 0.0, so an unchanged price shows no direction.
+    (v * 100.0).round() / 100.0 + 0.0
+}
+
+// Yahoo's chart API keeps the quote in `chart.result[0].meta`; the 1-minute bars beside it are
+// not read (they are empty over the weekend). The change is against `previousClose`, the prior
+// session's settlement that Yahoo's own change uses; `chartPreviousClose` is the fallback
+// (live 2026-12-20, both 27,668 for NQ=F; interval=1d answers carry only the latter). Outside the
+// session regularMarketPrice keeps the last trade. A symbol Yahoo does not know comes back as
+// `result: null` with error code "Not Found" (with HTTP 404, see yahoo_net_failure).
+fn parse_yahoo(body: &Value, symbol: &str) -> Result<RawQuote, Failure> {
+    let format = |what: &str| Failure::Format(format!("Yahoo Finance: {what}"));
+    let chart = body.get("chart").filter(|c| c.is_object()).ok_or_else(|| format("missing chart"))?;
+    let Some(meta) = chart.pointer("/result/0/meta") else {
+        let error = chart.get("error").filter(|e| e.is_object());
+        let code = error.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("");
+        return match (chart.get("result"), error) {
+            (Some(Value::Array(list)), _) if list.is_empty() => Err(Failure::NotFound),
+            (_, Some(_)) if code == "Not Found" => Err(Failure::NotFound),
+            (_, Some(e)) => Err(Failure::Api(format!(
+                "Yahoo Finance: {}",
+                e.get("description").and_then(Value::as_str).filter(|d| !d.is_empty()).unwrap_or(code)
+            ))),
+            _ => Err(format("missing result")),
+        };
+    };
+    let price = num(meta, "regularMarketPrice")
+        .filter(|p| *p > 0.0)
+        .ok_or_else(|| format("missing regularMarketPrice"))?;
+    let previous = first_num(meta, &["previousClose", "chartPreviousClose"])
+        .filter(|p| *p > 0.0)
+        .ok_or_else(|| format("missing previousClose"))?;
+    let name = yahoo_name(symbol)
+        .map(str::to_string)
+        .or_else(|| meta.get("shortName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| symbol.to_string());
+    Ok(RawQuote {
+        name,
+        price,
+        change: round2(price - previous),
+        change_pct: round2((price - previous) / previous * 100.0),
+        // Left empty so to_quote keeps points for index futures and USD/BBL for oil.
+        currency: String::new(),
+        delay_minutes: YAHOO_DELAY_MINUTES,
+        session: None,
+    })
 }
 
 /// One pick from the symbol search, in the same market + symbol form a tile stores.
@@ -695,8 +774,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-fn http_get_json(host: &str, path: &str) -> Result<Value, Failure> {
-    let body = net::get(&net::Get {
+fn http_get(host: &str, path: &str) -> Result<Vec<u8>, NetError> {
+    net::get(&net::Get {
         host,
         port: HTTPS_PORT,
         path,
@@ -710,15 +789,42 @@ fn http_get_json(host: &str, path: &str) -> Result<Value, Failure> {
         max_bytes: MAX_BODY_BYTES,
         headers: "",
     })
-    .map_err(|e| match e {
+}
+
+fn net_failure(e: NetError) -> Failure {
+    match e {
         NetError::Connect(m) => Failure::Network(m),
         NetError::Timeout => Failure::Network("timeout".into()),
         // As before the split: a broken-off answer from a quote server backs the host off too.
         NetError::Dropped(m) => Failure::Network(m),
         NetError::Status(code) => Failure::Api(format!("HTTP {code}")),
         NetError::TooLarge => Failure::Format("response too large".into()),
-    })?;
-    serde_json::from_slice(&body).map_err(|_| Failure::Format("response is not JSON".into()))
+    }
+}
+
+fn parse_json(body: &[u8]) -> Result<Value, Failure> {
+    serde_json::from_slice(body).map_err(|_| Failure::Format("response is not JSON".into()))
+}
+
+fn http_get_json(host: &str, path: &str) -> Result<Value, Failure> {
+    parse_json(&http_get(host, path).map_err(net_failure)?)
+}
+
+// net.rs drops the body of a non-200 answer, so a Yahoo failure is told by its status alone:
+// 404 is the unknown-symbol answer (as Naver's empty datas), 429 the rate limit, which backs the
+// symbol off like any server error. Every message names Yahoo so the tile's tooltip tells it
+// from a Naver failure.
+fn yahoo_net_failure(e: NetError) -> Failure {
+    match e {
+        NetError::Status(404) => Failure::NotFound,
+        NetError::Status(429) => Failure::Api("Yahoo Finance: HTTP 429 too many requests".into()),
+        e => match net_failure(e) {
+            Failure::Api(m) => Failure::Api(format!("Yahoo Finance: {m}")),
+            Failure::Format(m) => Failure::Format(format!("Yahoo Finance: {m}")),
+            Failure::Network(m) => Failure::Network(format!("Yahoo Finance: {m}")),
+            Failure::NotFound => Failure::NotFound,
+        },
+    }
 }
 
 fn to_quote(market: Market, raw: RawQuote) -> Quote {
@@ -797,9 +903,14 @@ fn keep_extended(prev: Option<&Quote>, new: Quote, now_micros: i64) -> Quote {
 // The only place that knows the quote sources' URLs and fields.
 fn fetch_quote(ticker: &Ticker) -> Result<Quote, Failure> {
     let (host, path) = ticker.url();
+    if ticker.market.from_yahoo() {
+        let body = http_get(host, &path).map_err(yahoo_net_failure)?;
+        let body = parse_json(&body).map_err(|_| Failure::Format("Yahoo Finance: response is not JSON".into()))?;
+        return Ok(to_quote(ticker.market, parse_yahoo(&body, &ticker.symbol)?));
+    }
     let body = http_get_json(host, &path)?;
     let raw = match ticker.market {
-        Market::Fx | Market::Energy => parse_market_index(&body, ticker.market)?,
+        Market::Fx => parse_market_index(&body, ticker.market)?,
         // US indices and futures have no such block.
         Market::Krx | Market::Nas | Market::Nys | Market::Ams => return stock_quote(ticker.market, &body),
         _ => parse_quote(&body)?,
@@ -991,7 +1102,12 @@ fn run_worker(shared: Arc<(Mutex<HashMap<String, Entry>>, Condvar)>) {
                         e.failures = 0;
                         let quote = keep_extended(e.state.quote.as_ref(), quote, unix * 1_000_000);
                         e.state = TileState { quote: Some(quote), error: None };
-                        e.next_due = now + if open { OPEN_INTERVAL } else { CLOSED_INTERVAL };
+                        e.next_due = now
+                            + match (open, ticker.market.from_yahoo()) {
+                                (false, _) => CLOSED_INTERVAL,
+                                (true, true) => YAHOO_OPEN_INTERVAL,
+                                (true, false) => OPEN_INTERVAL,
+                            };
                     }
                     // Server and format errors can be specific to one symbol (an odd instrument, a
                     // null field), so they back off per entry and the round goes on; a real format
@@ -1000,7 +1116,9 @@ fn run_worker(shared: Arc<(Mutex<HashMap<String, Entry>>, Condvar)>) {
                         let cap = if failure == Failure::NotFound { NOT_FOUND_BACKOFF_CAP } else { GLOBAL_BACKOFF_CAP };
                         e.state.error = Some(failure.to_error());
                         e.failures += 1;
-                        e.next_due = now + backoff(e.failures, cap);
+                        // A Yahoo symbol (a 429 above all) never retries sooner than it polls.
+                        let floor = if ticker.market.from_yahoo() { YAHOO_OPEN_INTERVAL } else { Duration::ZERO };
+                        e.next_due = now + backoff(e.failures, cap).max(floor);
                     }
                     Err(failure @ Failure::Network(_)) => {
                         // A network problem hits every symbol of the host alike: back the host off,
@@ -1591,8 +1709,11 @@ mod tests {
         assert_eq!(path("uidx", "DJI").1, "/api/realtime/worldstock/index/.DJI");
         assert_eq!(path("fx", "usdkrw"), (MARKET_INDEX_HOST, "/marketindex/exchange/FX_USDKRW".to_string()));
         assert_eq!(path("fx", "JPYKRW").1, "/marketindex/exchange/FX_JPYKRW");
-        assert_eq!(path("ufut", "nq"), (QUOTE_HOST, "/api/realtime/worldstock/futures/NQcv1".to_string()));
-        assert_eq!(path("energy", "CL"), (MARKET_INDEX_HOST, "/marketindex/energy/CLcv1".to_string()));
+        // CME Group futures go to Yahoo; their Naver code stays for the symbol search.
+        assert_eq!(path("ufut", "nq"), (YAHOO_HOST, "/v8/finance/chart/NQ%3DF?interval=1m&range=1d".to_string()));
+        assert_eq!(path("energy", "CL"), (YAHOO_HOST, "/v8/finance/chart/CL%3DF?interval=1m&range=1d".to_string()));
+        assert_eq!(Ticker::parse("ufut", "NQ").unwrap().reuters_code(), "NQcv1");
+        assert_eq!(Ticker::parse("energy", "cl").unwrap().reuters_code(), "CLcv1");
         assert_eq!(Ticker::parse("crypto", "btc").unwrap().reuters_code(), "KRW-BTC");
         assert!(Ticker::parse("crypto", "ETH").is_some());
         assert!(Ticker::parse("crypto", "XRP").is_none());
@@ -1895,6 +2016,117 @@ mod tests {
         // Realtime sources report no delay.
         assert_eq!(parse_quote(&kospi_body()).unwrap().delay_minutes, 0);
         assert_eq!(to_quote(Market::Energy, parse_market_index(&wti_body(), Market::Energy).unwrap()).delay_minutes, 10);
+    }
+
+    // Live response of query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=1m&range=1d on
+    // Sunday 2026-12-20 08:36 UTC (market closed; no bars), trimmed of the trading periods.
+    fn yahoo_body(symbol: &str, price: f64, previous: f64) -> Value {
+        json!({"chart": {"result": [{"meta": {
+            "currency": "USD", "symbol": symbol, "exchangeName": "CME", "isCMEFuture": true,
+            "instrumentType": "FUTURE", "regularMarketTime": 1797631199u64, "hasPrePostMarketData": false,
+            "gmtoffset": -18000, "timezone": "EST", "exchangeTimezoneName": "America/New_York",
+            "regularMarketPrice": price, "regularMarketChangePercent": 1.627,
+            "shortName": "Nasdaq 100 Mar 27", "chartPreviousClose": previous, "previousClose": previous,
+            "scale": 3, "priceHint": 2, "dataGranularity": "1m", "range": "1d"},
+            "indicators": {"quote": [{}]}}], "error": null}})
+    }
+
+    #[test]
+    fn parses_live_yahoo_futures_responses() {
+        // NQ=F: 28,118.25 against 27,668 (Yahoo's own fulldayChange 450.25, 1.627 %).
+        assert_eq!(
+            parse_yahoo(&yahoo_body("NQ=F", 28118.25, 27668.0), "NQ").unwrap(),
+            RawQuote {
+                name: "나스닥 100 선물".into(),
+                price: 28118.25,
+                change: 450.25,
+                change_pct: 1.63,
+                currency: String::new(),
+                delay_minutes: YAHOO_DELAY_MINUTES,
+                session: None,
+            }
+        );
+        // CL=F the same minute: 80.69 against 80.91 is -0.22, not -0.2199999.
+        let q = parse_yahoo(&yahoo_body("CL=F", 80.69, 80.91), "CL").unwrap();
+        assert_eq!((q.name.as_str(), q.price, q.change, q.change_pct), ("WTI 유가", 80.69, -0.22, -0.27));
+        // Unchanged has no direction: 0.0, never -0.0.
+        let q = parse_yahoo(&yahoo_body("CL=F", 80.91, 80.91), "CL").unwrap();
+        assert_eq!((q.change, q.change_pct), (0.0, 0.0));
+        assert!(q.change.is_sign_positive() && q.change_pct.is_sign_positive());
+        // A future without a Korean name takes Yahoo's short name.
+        assert_eq!(parse_yahoo(&yahoo_body("ES=F", 6000.0, 6000.0), "ES").unwrap().name, "Nasdaq 100 Mar 27");
+    }
+
+    #[test]
+    fn yahoo_change_is_against_previous_close_then_chart_previous_close() {
+        // previousClose wins when both are there and differ.
+        let mut body = yahoo_body("NQ=F", 28118.25, 27668.0);
+        body["chart"]["result"][0]["meta"]["chartPreviousClose"] = json!(27000.0);
+        assert_eq!(parse_yahoo(&body, "NQ").unwrap().change, 450.25);
+        // interval=1d answers (live, same minute) carry only chartPreviousClose.
+        body["chart"]["result"][0]["meta"].as_object_mut().unwrap().remove("previousClose");
+        assert_eq!(parse_yahoo(&body, "NQ").unwrap().change, 1118.25);
+        // A zero or null previous close, or no price, is a format error naming Yahoo.
+        for (key, value) in [("chartPreviousClose", json!(0)), ("chartPreviousClose", Value::Null), ("regularMarketPrice", Value::Null)] {
+            let mut broken = body.clone();
+            broken["chart"]["result"][0]["meta"][key] = value;
+            assert!(matches!(parse_yahoo(&broken, "NQ"), Err(Failure::Format(m)) if m.starts_with("Yahoo Finance")), "{key}");
+        }
+        // Weekday bars beside the meta are not read.
+        let mut weekday = yahoo_body("CL=F", 80.69, 80.91);
+        weekday["chart"]["result"][0]["timestamp"] = json!([1797600000u64, 1797600060u64]);
+        weekday["chart"]["result"][0]["indicators"] = json!({"quote": [{"close": [80.5, null], "volume": [10, 0]}]});
+        assert_eq!(parse_yahoo(&weekday, "CL").unwrap().change, -0.22);
+    }
+
+    #[test]
+    fn yahoo_errors_are_told_apart() {
+        // Live answer for an unknown symbol (with HTTP 404).
+        let unknown = json!({"chart": {"result": null, "error": {"code": "Not Found", "description": "No data found, symbol may be delisted"}}});
+        assert_eq!(parse_yahoo(&unknown, "ZZ"), Err(Failure::NotFound));
+        assert_eq!(parse_yahoo(&json!({"chart": {"result": [], "error": null}}), "NQ"), Err(Failure::NotFound));
+        let other = json!({"chart": {"result": null, "error": {"code": "Bad Request", "description": "Invalid input"}}});
+        assert_eq!(parse_yahoo(&other, "NQ"), Err(Failure::Api("Yahoo Finance: Invalid input".into())));
+        for body in [json!({"finance": {"error": {}}}), json!({"chart": {"result": null, "error": null}}), json!([])] {
+            assert!(matches!(parse_yahoo(&body, "NQ"), Err(Failure::Format(m)) if m.starts_with("Yahoo Finance")), "{body}");
+        }
+        // Statuses: 404 is an unknown symbol, 429 the rate limit; the rest keep their kind and
+        // name Yahoo, so a tooltip tells them from Naver's.
+        assert_eq!(yahoo_net_failure(NetError::Status(404)), Failure::NotFound);
+        assert_eq!(yahoo_net_failure(NetError::Status(429)), Failure::Api("Yahoo Finance: HTTP 429 too many requests".into()));
+        assert_eq!(yahoo_net_failure(NetError::Status(503)), Failure::Api("Yahoo Finance: HTTP 503".into()));
+        assert_eq!(yahoo_net_failure(NetError::Timeout), Failure::Network("Yahoo Finance: timeout".into()));
+        assert!(matches!(yahoo_net_failure(NetError::TooLarge), Failure::Format(_)));
+        assert_eq!(net_failure(NetError::Status(404)), Failure::Api("HTTP 404".into()));
+        assert_eq!(Failure::NotFound.to_error().kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn nasdaq_futures_and_wti_keep_their_tile_names_and_units() {
+        let nq = to_quote(Market::Ufut, parse_yahoo(&yahoo_body("NQ=F", 28118.25, 27668.0), "NQ").unwrap());
+        assert_eq!((nq.name.as_str(), nq.currency.as_str(), nq.decimals, nq.delay_minutes), ("나스닥 100 선물", "", 2, 10));
+        assert_eq!(nq.session, None);
+        let cl = to_quote(Market::Energy, parse_yahoo(&yahoo_body("CL=F", 80.69, 80.91), "CL").unwrap());
+        assert_eq!((cl.name.as_str(), cl.currency.as_str(), cl.decimals), ("WTI 유가", "USD/BBL", 2));
+        // The stored settings route to Yahoo, every other market stays where it was.
+        for (market, symbol) in [("ufut", "NQ"), ("energy", "CL")] {
+            let t = Ticker::parse(market, symbol).unwrap();
+            assert!(t.market.from_yahoo() && t.url().0 == YAHOO_HOST, "{market}:{symbol}");
+        }
+        for (market, symbol, host) in [
+            ("krx", "005930", QUOTE_HOST),
+            ("nas", "AAPL", QUOTE_HOST),
+            ("kidx", "KOSPI", QUOTE_HOST),
+            ("kfut", "FUT", QUOTE_HOST),
+            ("uidx", "IXIC", QUOTE_HOST),
+            ("fx", "USDKRW", MARKET_INDEX_HOST),
+            ("crypto", "BTC", UPBIT_HOST),
+        ] {
+            let t = Ticker::parse(market, symbol).unwrap();
+            assert!(!t.market.from_yahoo() && t.url().0 == host, "{market}:{symbol}");
+        }
+        assert_eq!(cache_key("ufut", "nq"), "ufut:NQ");
+        assert_eq!(cache_key("energy", "CL"), "energy:CL");
     }
 
     #[test]

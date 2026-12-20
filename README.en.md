@@ -50,13 +50,13 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
 
 ## Stock quote tiles
 
-> **Bitcoin and Ethereum come from Upbit's official public API (no key); every other quote comes from Naver Finance's unofficial API.** The Naver API is not official, so it may stop or change format without notice; the tile then shows `Quote format changed` or `Quote server error`.
+> **Bitcoin and Ethereum come from Upbit's official public API (no key), Nasdaq 100 futures and WTI from Yahoo Finance's public chart API, and every other quote from Naver Finance's unofficial API.** The Naver and Yahoo APIs are not official, so they may stop or change format without notice; the tile then shows `Quote format changed` or `Quote server error`.
 
 - Take the **Stock quote** tile out of the preset drawer, or change an info tile's type to **Stock / index / FX / crypto quote**, and pick the symbol. Type at least 2 characters of a name or ticker (e.g. `Samsung` in Korean, `NVDA`, `AAPL`) into **Search** and pick a result, or set the market and symbol by hand: a 6-digit code for Korean stocks (e.g. `005930`), or the exchange and ticker for US stocks (e.g. NASDAQ `AAPL`).
 - Search only lists symbols a tile can show. Some US symbols whose Naver code differs from the ticker (e.g. `BRK.B`, NYSE Arca ETFs with a `.K` suffix) are left out.
 - Indices, futures, exchange rates and crypto are picked from the **Index / futures / FX / crypto** list: KOSPI, KOSDAQ, KOSPI 200 futures (nearest month), NASDAQ Composite, S&P 500, Dow Jones, USD/KRW, JPY/KRW (per 100 yen), Nasdaq 100 futures, WTI crude oil, Bitcoin and Ethereum. Searching for other coins is not supported.
 - Exchange rates are Hana Bank's posted rates. Indices and futures are shown in points (pt), exchange rates and crypto in won, and WTI in dollars per barrel ($/bbl).
-- Nasdaq 100 futures and WTI are 10-minute delayed quotes on Naver, and the tile says `10 min delayed`.
+- Naver no longer serves CME Group quotes without a login, so Nasdaq 100 futures and WTI come from Yahoo Finance's continuous front-month quotes (`NQ=F`, `CL=F`). Existing tile settings keep working, and the change is against the previous settlement Yahoo gives. They count as delayed quotes, so the tile says `10 min delayed`, and they are fetched once a minute even during market hours.
 - The daily change of crypto is against Upbit's reference price at 00:00 UTC (09:00 KST).
 - Quotes are refreshed every 10 seconds during market hours and every 30 minutes outside them. Market hours are the following, plus 10 minutes to pick up the closing price; market holidays are not detected.
   - Korean stocks 08:00-20:00 (including the Nextrade pre- and after-market; ETFs too), Korean indices 09:00-15:30, KOSPI 200 futures 08:45-15:45 (the night session counts as closed), exchange rates 09:00 to 02:00 the next day (KST)
@@ -64,7 +64,7 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - Nasdaq 100 futures and WTI, Sunday 17:00 to Friday 16:00 US Central, with a daily break 16:00-17:00
   - Crypto counts as always open and is fetched every 10 seconds (within Upbit's limit of 10 requests per second per IP; both coins in one request)
   - Korean stocks, indices, KOSPI 200 futures and exchange rates count as open on weekdays only (US stocks follow the Sunday evening to Friday range above)
-- After consecutive failures the retry interval starts at 15 seconds and doubles up to 10 minutes (30 minutes for an unknown symbol).
+- After consecutive failures the retry interval starts at 15 seconds and doubles up to 10 minutes (30 minutes for an unknown symbol); after a failure other than a network error (server error, format change, unknown symbol), Nasdaq 100 futures and WTI wait at least a minute.
 - Several tiles with the same symbol share one request, only tiles on the current page are fetched, and fetching stops while the window is hidden in the tray.
 - A tile shows the name, current price, change and change rate (up in red, down in blue, as in Korean markets) and the time of the last successful fetch. When a fetch fails, the last good value stays and the tile tells apart `Symbol not found`, `Network error`, `Quote server error` and `Quote format changed`.
 - Korean stocks traded on Nextrade show its price and Naver's change during the pre-market (08:00-08:50, its last price kept until KRX opens) and after-market (15:30-20:00), marked `Pre` or `After` next to the fetch time. At other times the tile shows the KRX price.
@@ -183,6 +183,6 @@ TouchDeck/
     ├── win_window.rs           # Startup shortcut management
     ├── net.rs                  # WinHTTP GET (timeouts, response size cap, redirect and proxy settings)
     ├── data.rs                 # Data tile fetching, cache and retries, and data source (sources/) interpretation
-    ├── stock.rs                # Stock, index, FX and crypto quotes (Naver Finance, Upbit), symbol search and fetch schedule
+    ├── stock.rs                # Stock, index, FX and crypto quotes (Naver Finance, Yahoo Finance, Upbit), symbol search and fetch schedule
     └── lib.rs                  # Tauri commands and system tray
 ```
