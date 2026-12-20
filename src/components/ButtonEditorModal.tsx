@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AppWindow,
@@ -181,6 +181,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
   renderPreview,
 }) => {
   const { t, language } = useI18n();
+  const noWindowWaitHintId = useId();
   const [item, setItem] = useState<ButtonItem>(() =>
     initialItem ? structuredClone(initialItem) : DEFAULT_NEW_ITEM(t("editor.newButton"))
   );
@@ -440,6 +441,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
             workDir: resolved.workDir,
             procName: resolved.procName,
             toggleMinimize: false,
+            ...(prev.action.type === "app" && prev.action.noWindowWait ? { noWindowWait: true } : {}),
           },
         }));
       }
@@ -569,6 +571,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
   // [key, text]: the type first, then what else sums the tile up
   const summaryChips: [string, string][] = [
     ["type", typeName],
+    ...(item.action.type === "app" && item.action.noWindowWait
+      ? [["noWindowWait", t("editor.chipNoWindowWait")] as [string, string]]
+      : []),
     ...(hwSourceName ? [["source", hwSourceName] as [string, string]] : []),
     ...(widget?.kind === "data"
       ? ([
@@ -759,81 +764,98 @@ export const ButtonEditorModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {item.action.type === "app" && (
-                <>
-                  <div className="field-row">
-                    <label>{t("editor.exe")}</label>
-                    <div className="inline-group">
+              {item.action.type === "app" && (() => {
+                const appAction = item.action;
+                const noWindowWait = appAction.noWindowWait ?? false;
+                return (
+                  <>
+                    <div className="field-row">
+                      <label>{t("editor.exe")}</label>
+                      <div className="inline-group">
+                        <input
+                          type="text"
+                          value={appAction.exe}
+                          onChange={(e) =>
+                            setItem({
+                              ...item,
+                              action: { ...appAction, type: "app", exe: e.target.value },
+                            })
+                          }
+                          placeholder={t("editor.exePlaceholder")}
+                        />
+                        <button type="button" className="btn-secondary" onClick={handleBrowseApp} disabled={busy}>
+                          <FolderOpen size={14} /> {t("editor.browse")}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="field-row two-col">
+                      <div>
+                        <label>{t("editor.args")}</label>
+                        <input
+                          type="text"
+                          value={appAction.args ?? ""}
+                          onChange={(e) =>
+                            setItem({
+                              ...item,
+                              action: { ...appAction, args: e.target.value },
+                            })
+                          }
+                          placeholder={t("editor.argsPlaceholder")}
+                        />
+                      </div>
+                      <div>
+                        <label>{t("editor.procName")}</label>
+                        <input
+                          type="text"
+                          value={appAction.procName ?? ""}
+                          disabled={noWindowWait}
+                          onChange={(e) =>
+                            setItem({
+                              ...item,
+                              action: { ...appAction, procName: e.target.value },
+                            })
+                          }
+                          placeholder={t("editor.procPlaceholder")}
+                        />
+                      </div>
+                    </div>
+                    <label className="check-pill">
                       <input
-                        type="text"
-                        value={item.action.exe}
+                        type="checkbox"
+                        checked={appAction.toggleMinimize ?? false}
+                        disabled={noWindowWait}
                         onChange={(e) =>
                           setItem({
                             ...item,
-                            action: { ...item.action, type: "app", exe: e.target.value },
+                            action: { ...appAction, toggleMinimize: e.target.checked },
                           })
                         }
-                        placeholder={t("editor.exePlaceholder")}
                       />
-                      <button type="button" className="btn-secondary" onClick={handleBrowseApp} disabled={busy}>
-                        <FolderOpen size={14} /> {t("editor.browse")}
-                      </button>
+                      {t("editor.toggleMinimize")}
+                    </label>
+                    <div className="check-option">
+                      <label className="check-pill">
+                        <input
+                          type="checkbox"
+                          checked={noWindowWait}
+                          aria-describedby={noWindowWaitHintId}
+                          onChange={(e) => {
+                            const { noWindowWait: _prev, ...rest } = appAction;
+                            setItem({
+                              ...item,
+                              action: e.target.checked ? { ...rest, noWindowWait: true } : rest,
+                            });
+                          }}
+                        />
+                        {t("editor.noWindowWait")}
+                      </label>
+                      <span id={noWindowWaitHintId} className="field-hint">
+                        {t("editor.noWindowWaitHint")}
+                      </span>
                     </div>
-                  </div>
-                  <div className="field-row two-col">
-                    <div>
-                      <label>{t("editor.args")}</label>
-                      <input
-                        type="text"
-                        value={item.action.args ?? ""}
-                        onChange={(e) =>
-                          setItem({
-                            ...item,
-                            action: {
-                              ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                              args: e.target.value,
-                            },
-                          })
-                        }
-                        placeholder={t("editor.argsPlaceholder")}
-                      />
-                    </div>
-                    <div>
-                      <label>{t("editor.procName")}</label>
-                      <input
-                        type="text"
-                        value={item.action.procName ?? ""}
-                        onChange={(e) =>
-                          setItem({
-                            ...item,
-                            action: {
-                              ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                              procName: e.target.value,
-                            },
-                          })
-                        }
-                        placeholder={t("editor.procPlaceholder")}
-                      />
-                    </div>
-                  </div>
-                  <label className="check-pill">
-                    <input
-                      type="checkbox"
-                      checked={item.action.toggleMinimize ?? false}
-                      onChange={(e) =>
-                        setItem({
-                          ...item,
-                          action: {
-                            ...(item.action as Extract<ButtonAction, { type: "app" }>),
-                            toggleMinimize: e.target.checked,
-                          },
-                        })
-                      }
-                    />
-                    {t("editor.toggleMinimize")}
-                  </label>
-                </>
-              )}
+                  </>
+                );
+              })()}
 
               {item.action.type === "folder" && (
                 <div className="field-row">

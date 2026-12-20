@@ -144,3 +144,18 @@ test("the known action types and widget kinds are the same lists as in config.rs
   assert.deepEqual([...KNOWN_ACTION_TYPES].sort(), types);
   assert.deepEqual([...KNOWN_WIDGET_KINDS].sort(), kinds);
 });
+
+test("app actions with and without noWindowWait pass through wrapConfig and unwrapConfig unchanged", () => {
+  const legacyApp = { type: "app", exe: "C:\\Windows\\notepad.exe" };
+  const immediateApp = { type: "app", exe: "C:\\tools\\tapo-toggle-silent.exe", noWindowWait: true };
+  const cfg = {
+    ...wire(),
+    pages: [{ id: "p1", name: "a", slots: { "0": item("legacy", legacyApp), "1": item("silent", immediateApp) } }],
+    vault: [],
+  } as unknown as DeckConfig;
+
+  const wrapped = wrapConfig(cfg);
+  assert.deepEqual(wrapped.pages[0].slots["0"].action, legacyApp);
+  assert.deepEqual(wrapped.pages[0].slots["1"].action, immediateApp);
+  assert.deepEqual(unwrapConfig(wrapped), cfg);
+});

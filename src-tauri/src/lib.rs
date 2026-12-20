@@ -654,6 +654,7 @@ fn import_launchers_json_sync(path: &str) -> Result<usize, String> {
                         class_hint: entry.class_hint,
                         title_hint: entry.title_hint,
                         toggle_minimize: false,
+                        no_window_wait: false,
                     },
                     icon,
                 )

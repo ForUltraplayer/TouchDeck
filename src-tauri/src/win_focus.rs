@@ -687,6 +687,73 @@ fn handle_chrome(exe: &str, args: &str, work_dir: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_app_launch<FChrome, FFind, FFocus, FOpen, FWait>(
+    resolved_exe: String,
+    args: &str,
+    resolved_wd: String,
+    proc_name: &str,
+    class_hint: &str,
+    title_hint: &str,
+    toggle_minimize: bool,
+    no_window_wait: bool,
+    on_chrome: FChrome,
+    find_window: FFind,
+    focus_window: FFocus,
+    open: FOpen,
+    wait_focus: FWait,
+) -> Result<(), String>
+where
+    FChrome: FnOnce(InFlightGuard, String, String, String),
+    FFind: FnOnce(&str, &str, &str) -> Option<isize>,
+    FFocus: FnOnce(isize, bool),
+    FOpen: FnOnce(&str, &str, &str) -> Result<(), String>,
+    FWait: FnOnce(InFlightGuard, String, String, String),
+{
+    if no_window_wait {
+        return open(&resolved_exe, args, &resolved_wd);
+    }
+
+    let effective_proc = if proc_name.is_empty() {
+        Path::new(&resolved_exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        proc_name.to_string()
+    };
+    let flight_key = format!("app|{}|{}", resolved_exe.to_lowercase(), args);
+
+    // Chrome multi-profile handling
+    if effective_proc.eq_ignore_ascii_case("chrome")
+        && args.to_ascii_lowercase().contains("--profile-directory")
+    {
+        let Some(guard) = InFlightGuard::acquire(flight_key) else {
+            return Ok(());
+        };
+        on_chrome(guard, resolved_exe, args.to_string(), resolved_wd);
+        return Ok(());
+    }
+
+    if let Some(hwnd_raw) = find_window(&effective_proc, class_hint, title_hint) {
+        focus_window(hwnd_raw, toggle_minimize);
+        return Ok(());
+    }
+
+    let Some(guard) = InFlightGuard::acquire(flight_key) else {
+        return Ok(());
+    };
+    open(&resolved_exe, args, &resolved_wd)?;
+    wait_focus(
+        guard,
+        effective_proc,
+        class_hint.to_string(),
+        title_hint.to_string(),
+    );
+    Ok(())
+}
+
 pub fn execute_launch_action(action: &ButtonAction) -> Result<(), String> {
     match action {
         ButtonAction::App {
@@ -697,41 +764,27 @@ pub fn execute_launch_action(action: &ButtonAction) -> Result<(), String> {
             class_hint,
             title_hint,
             toggle_minimize,
-        } => {
-            let resolved_exe = resolve_exe_with_fallback(exe);
-            let resolved_wd = expand_env_vars(work_dir);
-            let effective_proc = if proc_name.is_empty() {
-                Path::new(&resolved_exe)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                proc_name.clone()
-            };
-            let flight_key = format!("app|{}|{}", resolved_exe.to_lowercase(), args);
-
-            // Chrome multi-profile handling
-            if effective_proc.eq_ignore_ascii_case("chrome")
-                && args.to_ascii_lowercase().contains("--profile-directory")
-            {
-                let Some(guard) = InFlightGuard::acquire(flight_key) else {
-                    return Ok(());
-                };
-                let exe_clone = resolved_exe;
-                let args_clone = args.clone();
-                let wd_clone = resolved_wd;
+            no_window_wait,
+        } => dispatch_app_launch(
+            resolve_exe_with_fallback(exe),
+            args,
+            expand_env_vars(work_dir),
+            proc_name,
+            class_hint,
+            title_hint,
+            *toggle_minimize,
+            *no_window_wait,
+            |guard, exe_clone, args_clone, wd_clone| {
                 thread::spawn(move || {
                     let _guard = guard;
                     handle_chrome(&exe_clone, &args_clone, &wd_clone);
                 });
-                return Ok(());
-            }
-
-            let wins = find_process_windows(&effective_proc);
-            if let Some(hwnd) = pick_best_window(&wins, class_hint, title_hint) {
-                let do_toggle = *toggle_minimize;
-                let hwnd_raw = hwnd.0 as isize;
+            },
+            |effective_proc, ch, th| {
+                let wins = find_process_windows(effective_proc);
+                pick_best_window(&wins, ch, th).map(|hwnd| hwnd.0 as isize)
+            },
+            |hwnd_raw, do_toggle| {
                 thread::spawn(move || unsafe {
                     let target = HWND(hwnd_raw as *mut _);
                     if do_toggle && GetForegroundWindow() == target && !IsIconic(target).as_bool() {
@@ -740,23 +793,17 @@ pub fn execute_launch_action(action: &ButtonAction) -> Result<(), String> {
                         force_foreground(target);
                     }
                 });
-                return Ok(());
-            }
-
-            let Some(guard) = InFlightGuard::acquire(flight_key) else {
-                return Ok(());
-            };
-            shell_open(&resolved_exe, args, &resolved_wd)?;
-            let ch = class_hint.clone();
-            let th = title_hint.clone();
-            thread::spawn(move || {
-                let _guard = guard;
-                if !effective_proc.is_empty() {
-                    wait_and_focus_process(&effective_proc, &ch, &th, 8000);
-                }
-            });
-            Ok(())
-        }
+            },
+            shell_open,
+            |guard, effective_proc, ch, th| {
+                thread::spawn(move || {
+                    let _guard = guard;
+                    if !effective_proc.is_empty() {
+                        wait_and_focus_process(&effective_proc, &ch, &th, 8000);
+                    }
+                });
+            },
+        ),
         ButtonAction::Folder { path } => {
             let folder = expand_env_vars(path);
             let Some(guard) =
@@ -853,5 +900,209 @@ mod tests {
         });
         worker.join().unwrap();
         assert!(InFlightGuard::acquire(key).is_some());
+    }
+
+    #[test]
+    fn no_window_wait_skips_window_lookup_in_flight_guard_and_wait() {
+        let exe = r"C:\__test__\tapo-toggle-silent.exe";
+        let args = "--toggle";
+        let wd = r"C:\__test__";
+        let _held = InFlightGuard::acquire(format!("app|{}|{args}", exe.to_lowercase())).unwrap();
+        let mut opened = Vec::new();
+
+        for _ in 0..2 {
+            let res = dispatch_app_launch(
+                exe.to_string(),
+                args,
+                wd.to_string(),
+                "tapo-toggle-silent",
+                "",
+                "",
+                true,
+                true,
+                |_, _, _, _| panic!("on_chrome must not run when no_window_wait is true"),
+                |_, _, _| panic!("find_window must not run when no_window_wait is true"),
+                |_, _| panic!("focus_window must not run when no_window_wait is true"),
+                |e, a, w| {
+                    opened.push((e.to_string(), a.to_string(), w.to_string()));
+                    Ok(())
+                },
+                |_, _, _, _| panic!("wait_focus must not run when no_window_wait is true"),
+            );
+            assert!(res.is_ok());
+        }
+        assert_eq!(
+            opened,
+            vec![
+                (exe.to_string(), args.to_string(), wd.to_string()),
+                (exe.to_string(), args.to_string(), wd.to_string()),
+            ]
+        );
+
+        // Chrome multi-profile path is also skipped when no_window_wait is true.
+        let mut chrome_opened = false;
+        let res = dispatch_app_launch(
+            r"C:\__test__\chrome.exe".to_string(),
+            "--profile-directory=Default",
+            "".to_string(),
+            "chrome",
+            "",
+            "",
+            false,
+            true,
+            |_, _, _, _| panic!("on_chrome must not run when no_window_wait is true"),
+            |_, _, _| panic!("find_window must not run when no_window_wait is true"),
+            |_, _| panic!("focus_window must not run when no_window_wait is true"),
+            |_, _, _| {
+                chrome_opened = true;
+                Ok(())
+            },
+            |_, _, _, _| panic!("wait_focus must not run when no_window_wait is true"),
+        );
+        assert!(res.is_ok());
+        assert!(chrome_opened);
+
+        // Errors from open propagate directly.
+        let err = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "",
+            "",
+            "",
+            false,
+            true,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |_, _, _| panic!("find_window must not run"),
+            |_, _| panic!("focus_window must not run"),
+            |_, _, _| Err("launch failed".to_string()),
+            |_, _, _, _| panic!("wait_focus must not run"),
+        );
+        assert_eq!(err, Err("launch failed".to_string()));
+    }
+
+    #[test]
+    fn default_window_wait_blocks_repeat_launch_while_in_flight_and_focuses_existing() {
+        let exe = r"C:\__test__\windowed-app.exe";
+        let args = "--open";
+        let wd = r"C:\__test__";
+
+        // First launch opens and hands guard to wait_focus.
+        let mut open_calls = 0;
+        let mut held_guard = None;
+        let res = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "",
+            "cls",
+            "ttl",
+            false,
+            false,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |proc_name, ch, th| {
+                assert_eq!(proc_name, "windowed-app");
+                assert_eq!(ch, "cls");
+                assert_eq!(th, "ttl");
+                None
+            },
+            |_, _| panic!("focus_window must not run when no window exists"),
+            |_, _, _| {
+                open_calls += 1;
+                Ok(())
+            },
+            |guard, proc_name, ch, th| {
+                assert_eq!(proc_name, "windowed-app");
+                assert_eq!(ch, "cls");
+                assert_eq!(th, "ttl");
+                held_guard = Some(guard);
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(open_calls, 1);
+        assert!(held_guard.is_some());
+
+        // Second launch while guard is held returns Ok without opening or waiting again.
+        let res = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "",
+            "",
+            "",
+            false,
+            false,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |_, _, _| None,
+            |_, _| panic!("focus_window must not run"),
+            |_, _, _| panic!("open must not run while in flight"),
+            |_, _, _, _| panic!("wait_focus must not run while in flight"),
+        );
+        assert!(res.is_ok());
+
+        // Dropping the guard allows launching again; an open error releases the guard immediately.
+        drop(held_guard);
+        let err = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "",
+            "",
+            "",
+            false,
+            false,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |_, _, _| None,
+            |_, _| panic!("focus_window must not run"),
+            |_, _, _| {
+                open_calls += 1;
+                Err("open err".to_string())
+            },
+            |_, _, _, _| panic!("wait_focus must not run when open fails"),
+        );
+        assert_eq!(err, Err("open err".to_string()));
+        assert_eq!(open_calls, 2);
+
+        let mut third_opened = false;
+        let res = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "",
+            "",
+            "",
+            false,
+            false,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |_, _, _| None,
+            |_, _| panic!("focus_window must not run"),
+            |_, _, _| {
+                third_opened = true;
+                Ok(())
+            },
+            |_, _, _, _| {},
+        );
+        assert!(res.is_ok());
+        assert!(third_opened);
+
+        // Existing window is focused without launching or waiting.
+        let mut focused = None;
+        let res = dispatch_app_launch(
+            exe.to_string(),
+            args,
+            wd.to_string(),
+            "windowed-app",
+            "",
+            "",
+            true,
+            false,
+            |_, _, _, _| panic!("on_chrome must not run"),
+            |_, _, _| Some(42),
+            |hwnd, do_toggle| focused = Some((hwnd, do_toggle)),
+            |_, _, _| panic!("open must not run when window exists"),
+            |_, _, _, _| panic!("wait_focus must not run when window exists"),
+        );
+        assert!(res.is_ok());
+        assert_eq!(focused, Some((42, true)));
     }
 }

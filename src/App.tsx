@@ -334,7 +334,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
       let needVol = false;
 
       for (const b of items) {
-        if (b.action.type === "app") {
+        if (b.action.type === "app" && !b.action.noWindowWait) {
           const pn =
             b.action.procName || b.action.exe.split(/[\\/]/).pop()?.replace(/\.exe$/i, "") || "";
           if (pn) procs.push(pn);
@@ -1448,7 +1448,7 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
               const item = viewSlots[String(idx)];
               const resolvedIcon = item?.iconPath ? assetMap[item.iconPath] : undefined;
               let procKey = "";
-              if (item?.action.type === "app") {
+              if (item?.action.type === "app" && !item.action.noWindowWait) {
                 procKey = (
                   item.action.procName ||
                   item.action.exe.split(/[\\/]/).pop()?.replace(/\.exe$/i, "") ||

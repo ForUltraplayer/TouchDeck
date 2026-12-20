@@ -47,6 +47,7 @@ export type ButtonAction =
       classHint?: string;
       titleHint?: string;
       toggleMinimize?: boolean;
+      noWindowWait?: boolean;
     }
   | {
       type: "folder";

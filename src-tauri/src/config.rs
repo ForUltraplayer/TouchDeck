@@ -47,6 +47,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeConfig {
@@ -169,6 +173,8 @@ pub enum ButtonAction {
         title_hint: String,
         #[serde(default, rename = "toggleMinimize")]
         toggle_minimize: bool,
+        #[serde(default, rename = "noWindowWait", skip_serializing_if = "is_false")]
+        no_window_wait: bool,
     },
     Folder {
         path: String,
@@ -1888,6 +1894,100 @@ mod tests {
         assert!(notice.is_none());
         assert_eq!(reloaded.version, 2);
         assert_eq!(reloaded.pages[0].slots["0"].text_color, "#FFFFFF");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_action_no_window_wait_defaults_and_round_trips() {
+        // Legacy app action without noWindowWait defaults to false and omits the field on serialize.
+        let legacy: ButtonAction = serde_json::from_value(serde_json::json!({
+            "type": "app",
+            "exe": "C:\\Windows\\notepad.exe"
+        }))
+        .unwrap();
+        assert!(matches!(legacy, ButtonAction::App { no_window_wait: false, .. }));
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("noWindowWait").is_none());
+
+        // Explicit false also deserializes to false and omits noWindowWait on serialize.
+        let explicit_false: ButtonAction = serde_json::from_value(serde_json::json!({
+            "type": "app",
+            "exe": "C:\\Windows\\notepad.exe",
+            "noWindowWait": false
+        }))
+        .unwrap();
+        assert!(matches!(explicit_false, ButtonAction::App { no_window_wait: false, .. }));
+        assert!(serde_json::to_value(&explicit_false).unwrap().get("noWindowWait").is_none());
+
+        // Explicit true preserves noWindowWait: true across serialization.
+        let immediate: ButtonAction = serde_json::from_value(serde_json::json!({
+            "type": "app",
+            "exe": "C:\\tools\\tapo-toggle-silent.exe",
+            "noWindowWait": true
+        }))
+        .unwrap();
+        assert!(matches!(immediate, ButtonAction::App { no_window_wait: true, .. }));
+        assert_eq!(serde_json::to_value(&immediate).unwrap()["noWindowWait"], true);
+
+        // Full DeckConfig save/reload keeps both legacy and immediate-launch app tiles intact.
+        let dir = test_dir("app_no_window_wait");
+        let mut json = serde_json::to_value(DeckConfig::default()).unwrap();
+        json["pages"][0]["slots"]["0"] = slot(
+            "legacy-app",
+            serde_json::json!({
+                "type": "app",
+                "exe": "C:\\Windows\\notepad.exe",
+                "args": "",
+                "workDir": "",
+                "procName": "notepad",
+                "classHint": "",
+                "titleHint": "",
+                "toggleMinimize": false
+            }),
+        );
+        json["pages"][0]["slots"]["1"] = slot(
+            "silent-app",
+            serde_json::json!({
+                "type": "app",
+                "exe": "C:\\tools\\tapo-toggle-silent.exe",
+                "args": "--toggle",
+                "workDir": "",
+                "procName": "",
+                "classHint": "",
+                "titleHint": "",
+                "toggleMinimize": false,
+                "noWindowWait": true
+            }),
+        );
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let (cfg, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(backups_in(&dir, "corrupt").is_empty());
+        assert!(matches!(
+            cfg.pages[0].slots["0"].action,
+            ButtonAction::App { no_window_wait: false, .. }
+        ));
+        assert!(matches!(
+            cfg.pages[0].slots["1"].action,
+            ButtonAction::App { no_window_wait: true, .. }
+        ));
+
+        save_config_to_dir(&dir, &cfg).unwrap();
+        let (reloaded, notice) = load_or_recover_config_in(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(backups_in(&dir, "corrupt").is_empty());
+        assert!(matches!(
+            reloaded.pages[0].slots["0"].action,
+            ButtonAction::App { no_window_wait: false, .. }
+        ));
+        assert!(matches!(
+            reloaded.pages[0].slots["1"].action,
+            ButtonAction::App { no_window_wait: true, .. }
+        ));
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert!(disk["pages"][0]["slots"]["0"]["action"].get("noWindowWait").is_none());
+        assert_eq!(disk["pages"][0]["slots"]["1"]["action"]["noWindowWait"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 }
