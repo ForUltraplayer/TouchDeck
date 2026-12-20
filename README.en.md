@@ -19,6 +19,7 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
 - **Focus preservation (`WS_EX_NOACTIVATE`) & control of running windows**
   - Tapping a button runs its command without stealing focus from your main window (game, editor or browser).
   - Apps that are already running show a **running indicator dot** in the button's top-left corner; tapping restores them from minimized (`SW_RESTORE`) and brings them to the front (optionally, tapping again minimizes them).
+  - For windowless CLI tools and scripts, turning on **Don't wait for window (run immediately)** on an app tile skips window tracking and the 8-second duplicate-launch wait so it can be triggered again immediately.
   - Explorer folders reuse an already open window for the same path through `IShellWindows` instead of opening a duplicate.
   - For apps that update into versioned folders (`app-*`), the newest version folder is found automatically.
 - **Stream Deck basics & widget tiles**
