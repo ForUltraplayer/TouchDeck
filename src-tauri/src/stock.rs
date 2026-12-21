@@ -195,6 +195,16 @@ pub fn cache_key(market: &str, symbol: &str) -> String {
     format!("{}:{}", market.trim().to_ascii_lowercase(), symbol.trim().to_ascii_uppercase())
 }
 
+/// Validates a stock tile's market and symbol using the exact same rules as the poller.
+pub fn is_valid_target(market: &str, symbol: &str) -> bool {
+    Ticker::parse(market, symbol).is_some()
+}
+
+/// Supported market codes for stock quote tiles.
+pub fn supported_markets() -> &'static [&'static str] {
+    &["krx", "nas", "nys", "ams", "kidx", "kfut", "uidx", "fx", "ufut", "energy", "crypto"]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quote {

@@ -1,9 +1,18 @@
 [package]
 name = "touchdeck"
-version = "0.4.2"
+version = "0.5.0"
 description = "Lightweight Windows touchscreen launcher & Stream Deck alternative"
 authors = ["ForUltraplayer"]
 edition = "2021"
+default-run = "touchdeck"
+
+[[bin]]
+name = "touchdeck"
+path = "src/main.rs"
+
+[[bin]]
+name = "touchdeck-cli"
+path = "src/bin/touchdeck_cli.rs"
 
 [lib]
 name = "touchdeck_lib"

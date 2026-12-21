@@ -1,8 +1,10 @@
-mod config;
+pub mod cli;
+pub mod config;
 mod data;
 mod i18n;
 mod net;
-mod stock;
+pub mod stock;
+pub mod watcher;
 mod win_com;
 mod win_discord;
 mod win_firewall;
@@ -60,7 +62,7 @@ struct TrayLabels {
 }
 
 // Call after a config save/import, off the main thread and outside the config lock.
-fn refresh_tray_labels(app: &AppHandle) {
+pub(crate) fn refresh_tray_labels(app: &AppHandle) {
     let Some(tray) = app.try_state::<TrayLabels>() else {
         return;
     };
@@ -863,6 +865,10 @@ pub fn run() {
                 items,
                 lang: Mutex::new(lang),
             });
+
+            if let Some(watcher) = watcher::ConfigWatcher::start_for_app(app.handle().clone()) {
+                app.manage(watcher);
+            }
 
             // Sync or restore the Startup shortcut off the main UI thread.
             thread::spawn(move || match win_window::sync_autostart_on_startup(saved_autostart) {

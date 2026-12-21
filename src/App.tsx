@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { api, assetUrl, hexToRgba, stockKey } from "./api";
+import { wrapConfig } from "./actionCompat";
+import { resolveInitialPageIndex, resolveReloadPageIndex } from "./configReload";
 import { collectDataTargets, dataKey, type DataValueState } from "./dataTile";
 import {
   allTiles,
@@ -147,6 +149,9 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const stockInFlightRef = useRef(false);
   const dataInFlightRef = useRef(false);
   const requestedAssetsRef = useRef(new Set<string>());
+  const assetMapRef = useRef<Record<string, string>>({});
+  assetMapRef.current = assetMap;
+  const lastActivePageRef = useRef<number | null>(null);
   const wantNoActivateRef = useRef(true);
   const slotDragPendingRef = useRef<{
     fromSlot: number;
@@ -247,8 +252,8 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
   const reloadConfig = useCallback(async () => {
     const loaded = await api.getConfig();
     setLoadError(null);
-    // After an import or restore the same slot keys may lead to other folders: start at the page grid
-    setFolderPath([]);
+    lastActivePageRef.current = loaded.activePage ?? null;
+    setPageIndex(resolveInitialPageIndex(loaded.activePage, loaded.pages.length));
     syncHomeFromConfig(loaded);
     setConfig(loaded);
     api
@@ -258,7 +263,34 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
         if (notice) showToast(notice, 20000);
       })
       .catch(() => {});
-  }, [syncHomeFromConfig, showToast]);
+  }, [syncHomeFromConfig, showToast, setPageIndex]);
+
+  const applyExternalConfig = useCallback(
+    (incoming: DeckConfig) => {
+      const wrapped = wrapConfig(incoming);
+      // Do not call persistConfig or mark dirty: external reloads must never echo a save back.
+      configRef.current = wrapped;
+      syncHomeFromConfig(wrapped);
+      setConfig(wrapped);
+      // Drop unresolved cache entries so icons written alongside an external edit resolve promptly.
+      for (const rel of Array.from(requestedAssetsRef.current)) {
+        if (!assetMapRef.current[rel]) requestedAssetsRef.current.delete(rel);
+      }
+      const nextActive = wrapped.activePage ?? null;
+      const nextPage = resolveReloadPageIndex(
+        pageIndexRef.current,
+        lastActivePageRef.current,
+        nextActive,
+        wrapped.pages.length
+      );
+      lastActivePageRef.current = nextActive;
+      if (nextPage !== null && nextPage !== pageIndexRef.current) {
+        setPageIndex(nextPage);
+      }
+      pollNowRef.current();
+    },
+    [syncHomeFromConfig, setPageIndex]
+  );
 
   // Initial config and Discord state load
   useEffect(() => {
@@ -306,14 +338,18 @@ export const App: React.FC<{ systemLanguage: Language }> = ({ systemLanguage }) 
     const u5 = listen<DiscordConfig>("discord-config-updated", (e) => {
       setConfig((prev) => (prev ? { ...prev, discord: e.payload } : prev));
     });
+    const u6 = listen<DeckConfig>("config-reloaded", (e) => {
+      applyExternalConfig(e.payload);
+    });
     return () => {
       u1.then((fn) => fn());
       u2.then((fn) => fn());
       u3.then((fn) => fn());
       u4.then((fn) => fn());
       u5.then((fn) => fn());
+      u6.then((fn) => fn());
     };
-  }, []);
+  }, [applyExternalConfig]);
 
   // Poll live status (volume, running processes, SMTC, CPU/RAM, clock)
   useEffect(() => {

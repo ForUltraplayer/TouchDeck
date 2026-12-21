@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
@@ -18,6 +19,40 @@ const DPAPI_ENTROPY: &[u8] = b"TouchDeck.discord";
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 // User-facing message left by a config reset, handed to the UI once.
 static CONFIG_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+// Last config bytes written by this process per normalized data directory, so the
+// file watcher ignores our own saves without suppressing later external changes.
+static SELF_SAVED: OnceLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = OnceLock::new();
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn normalize_dir_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+pub(crate) fn record_self_saved(dir: &Path, bytes: &[u8]) {
+    let key = normalize_dir_key(dir);
+    let map = SELF_SAVED.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, bytes.to_vec());
+}
+
+pub(crate) fn clear_self_saved(dir: &Path) {
+    let key = normalize_dir_key(dir);
+    if let Some(map) = SELF_SAVED.get() {
+        map.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+}
+
+pub(crate) fn consume_self_saved_if_matches(dir: &Path, bytes: &[u8]) -> bool {
+    let key = normalize_dir_key(dir);
+    let Some(map) = SELF_SAVED.get() else {
+        return false;
+    };
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = guard.get(&key).is_some_and(|saved| saved == bytes);
+    if matches {
+        guard.remove(&key);
+    }
+    matches
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -350,6 +385,8 @@ pub struct DeckConfig {
     pub language: Option<String>, // "ko" | "en" | "ja"; None = follow Windows
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_page: Option<usize>,
 }
 
 impl Default for DeckConfig {
@@ -598,8 +635,24 @@ impl Default for DeckConfig {
             auto_check_update: true,
             language: None,
             autostart: None,
+            active_page: None,
         }
     }
+}
+
+pub fn resolve_default_config_path() -> Result<(PathBuf, bool), String> {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let portable_dir = exe_dir.join("data");
+            let portable_flag = exe_dir.join("portable.flag");
+            if portable_dir.exists() || portable_flag.exists() {
+                return Ok((portable_dir.join("config.json"), true));
+            }
+        }
+    }
+
+    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA env not set".to_string())?;
+    Ok((PathBuf::from(appdata).join("TouchDeck").join("config.json"), false))
 }
 
 pub fn get_data_dir() -> Result<PathBuf, String> {
@@ -705,24 +758,64 @@ fn sanitize_config(mut cfg: DeckConfig) -> DeckConfig {
     cfg.language = cfg
         .language
         .filter(|code| i18n::Lang::from_code(code).is_some());
+    cfg.active_page = cfg
+        .active_page
+        .map(|idx| idx.min(cfg.pages.len().saturating_sub(1)));
     limit_folder_depth(&mut cfg);
     migrate_v1_sys_stats_title_color(&mut cfg);
     cfg
 }
 
+pub fn sanitize_config_value(cfg: DeckConfig) -> DeckConfig {
+    sanitize_config(cfg)
+}
+
+pub fn strip_secrets_for_backup(bytes: &[u8]) -> Vec<u8> {
+    strip_backup_secrets(bytes)
+}
+
+pub fn current_config_version() -> u32 {
+    CURRENT_CONFIG_VERSION
+}
+
+pub fn known_action_types() -> &'static [&'static str] {
+    KNOWN_ACTION_TYPES
+}
+
+pub fn known_widget_kinds() -> &'static [&'static str] {
+    KNOWN_WIDGET_KINDS
+}
+
 pub(crate) fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    // Per-process temp name so two processes never write into the same temp file.
-    let tmp_path = dir.join(format!("{name}.{}.tmp", std::process::id()));
-    let written = fs::File::create(&tmp_path)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        })
-        .and_then(|_| fs::rename(&tmp_path, dir.join(name)));
-    if written.is_err() {
+    // Per-process and per-write temp name so concurrent threads/processes never collide.
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let dst_path = dir.join(name);
+    let created = fs::File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = created {
         let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
     }
-    written.map_err(|e| e.to_string())
+    let mut attempt = 0u8;
+    loop {
+        match fs::rename(&tmp_path, &dst_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = e.kind() == ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32));
+                if retryable && attempt < 5 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.to_string());
+            }
+        }
+    }
 }
 
 // DPAPI with the current-user scope: only this Windows account on this PC can decrypt.
@@ -786,7 +879,7 @@ fn save_discord_secrets(dir: &Path, dc: &DiscordConfig) -> Result<(), String> {
 // A missing or undecryptable file (another Windows user or PC, e.g. a copied
 // portable folder) leaves the secrets empty: Discord then needs a new
 // authorization, and the rest of the config still loads.
-fn fill_discord_secrets(dir: &Path, dc: &mut DiscordConfig) {
+pub(crate) fn fill_discord_secrets_in(dir: &Path, dc: &mut DiscordConfig) {
     let secrets = fs::read(dir.join(DISCORD_SECRETS_FILE))
         .ok()
         .and_then(|blob| dpapi(&blob, false, DPAPI_ENTROPY).ok())
@@ -797,12 +890,66 @@ fn fill_discord_secrets(dir: &Path, dc: &mut DiscordConfig) {
     dc.refresh_token = secrets.refresh_token;
 }
 
+fn fill_discord_secrets(dir: &Path, dc: &mut DiscordConfig) {
+    fill_discord_secrets_in(dir, dc);
+}
+
+pub fn read_config_raw_at(path: &Path) -> Result<(Vec<u8>, DeckConfig), String> {
+    let mut tries = 0u8;
+    let bytes = loop {
+        match fs::read(path) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(format!("config file not found: {}", path.display()));
+            }
+            Err(e) => {
+                let retryable = e.kind() == ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32));
+                if retryable && tries < 3 {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    continue;
+                }
+                return Err(detail(Text::ConfigReadFailed, e));
+            }
+        }
+    };
+    let mut cfg: DeckConfig =
+        serde_json::from_slice(&bytes).map_err(|e| detail(Text::InvalidConfigJson, e))?;
+    if !cfg.discord.has_secrets() && !cfg.discord.client_id.is_empty() {
+        if let Some(dir) = path.parent() {
+            fill_discord_secrets_in(dir, &mut cfg.discord);
+        }
+    }
+    Ok((bytes, cfg))
+}
+
+pub fn write_config_atomic_at(path: &Path, cfg: &DeckConfig) -> Result<Vec<u8>, String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid config file name: {}", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    write_file_atomic(dir, file_name, &json)?;
+    Ok(json)
+}
+
 fn save_config_to_dir(dir: &Path, cfg: &DeckConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     // Secrets first: config.json no longer carries them, so a failed encryption
     // must stop the save before config.json is rewritten.
     save_discord_secrets(dir, &cfg.discord)?;
-    write_file_atomic(dir, "config.json", json.as_bytes())
+    record_self_saved(dir, json.as_bytes());
+    if let Err(e) = write_file_atomic(dir, "config.json", json.as_bytes()) {
+        clear_self_saved(dir);
+        return Err(e);
+    }
+    Ok(())
 }
 
 // Backups accumulate next to config.json, so the plaintext Discord secrets of an
@@ -891,7 +1038,10 @@ fn load_or_recover_config_in(dir: &Path) -> Result<(DeckConfig, Option<String>),
             if migrated {
                 // Persist the v1 -> v2 schema bump without touching discord_secrets.dat.
                 if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-                    let _ = write_file_atomic(dir, "config.json", json.as_bytes());
+                    record_self_saved(dir, json.as_bytes());
+                    if write_file_atomic(dir, "config.json", json.as_bytes()).is_err() {
+                        clear_self_saved(dir);
+                    }
                 }
             }
             Ok((cfg, None))
@@ -1025,10 +1175,17 @@ pub fn import_config_with_backup<F: FnOnce(DeckConfig) -> DeckConfig>(
     Ok(next)
 }
 
-pub fn copy_image_to_assets(source_path: &str, prefix: &str) -> Result<String, String> {
+pub fn copy_image_to_assets_in(
+    dir: &Path,
+    source_path: &str,
+    prefix: &str,
+) -> Result<String, String> {
     let src = Path::new(source_path);
     if !src.exists() {
         return Err(detail(Text::FileDoesNotExist, source_path));
+    }
+    if !src.is_file() {
+        return Err(format!("not a file: {source_path}"));
     }
     let ext = src
         .extension()
@@ -1043,19 +1200,40 @@ pub fn copy_image_to_assets(source_path: &str, prefix: &str) -> Result<String, S
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let name = format!("{}_{}.{}", safe_prefix, stamp, ext);
-    let data_dir = get_data_dir()?;
-    let dest = data_dir.join("assets").join(&name);
+    let assets_dir = dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| e.to_string())?;
+    let mut n = 0u32;
+    let name = loop {
+        let candidate = if n == 0 {
+            format!("{safe_prefix}_{stamp}.{ext}")
+        } else {
+            format!("{safe_prefix}_{stamp}_{n}.{ext}")
+        };
+        if !assets_dir.join(&candidate).exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    let dest = assets_dir.join(&name);
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
     Ok(format!("assets/{name}"))
 }
 
-pub fn resolve_asset_path(rel_or_abs: &str) -> Result<PathBuf, String> {
+pub fn copy_image_to_assets(source_path: &str, prefix: &str) -> Result<String, String> {
+    copy_image_to_assets_in(&get_data_dir()?, source_path, prefix)
+}
+
+pub fn resolve_asset_path_in(dir: &Path, rel_or_abs: &str) -> PathBuf {
     let p = Path::new(rel_or_abs);
     if p.is_absolute() {
-        return Ok(p.to_path_buf());
+        p.to_path_buf()
+    } else {
+        dir.join(p)
     }
-    Ok(get_data_dir()?.join(p))
+}
+
+pub fn resolve_asset_path(rel_or_abs: &str) -> Result<PathBuf, String> {
+    Ok(resolve_asset_path_in(&get_data_dir()?, rel_or_abs))
 }
 
 #[cfg(test)]

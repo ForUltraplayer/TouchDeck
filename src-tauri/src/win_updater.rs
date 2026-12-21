@@ -166,7 +166,11 @@ fn pick_portable_exe_asset(val: &Value) -> Option<String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if name.ends_with(".exe") && !name.contains("setup") && !name.contains("installer") {
+        if name.ends_with(".exe")
+            && !name.contains("setup")
+            && !name.contains("installer")
+            && !name.contains("cli")
+        {
             if let Some(u) = asset.get("browser_download_url").and_then(|v| v.as_str()) {
                 return Some(u.to_string());
             }
@@ -340,7 +344,9 @@ mod tests {
         let release = json!({
             "assets": [
                 { "name": "TouchDeck_0.2.7_x64-setup.exe", "browser_download_url": "https://example.com/setup.exe" },
-                { "name": "TouchDeck-v0.2.7-windows-x64.exe", "browser_download_url": "https://example.com/portable.exe" }
+                { "name": "TouchDeck-v0.5.0-windows-x64-cli.exe", "browser_download_url": "https://example.com/cli-dashed.exe" },
+                { "name": "TouchDeck-v0.2.7-windows-x64.exe", "browser_download_url": "https://example.com/portable.exe" },
+                { "name": "TouchDeckCLI-v0.5.0-windows-x64.exe", "browser_download_url": "https://example.com/cli.exe" }
             ]
         });
         assert_eq!(

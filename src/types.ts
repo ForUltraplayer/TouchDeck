@@ -208,6 +208,8 @@ export interface DeckConfig {
   language?: Language | null;
   // Managed by the backend autostart command to survive installer upgrades
   autostart?: boolean | null;
+  // Optional active page index used for startup and external hot-reload page switching
+  activePage?: number | null;
 }
 
 export type Language = "ko" | "en" | "ja";

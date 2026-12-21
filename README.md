@@ -114,15 +114,31 @@ Windows 터치모니터 및 데스크톱 환경을 위한 **초경량 Stream Dec
 - 허용 단수보다 깊은 폴더가 든 설정 파일을 불러오면 넘치는 폴더를 안의 타일과 함께 보관함으로 옮깁니다.
 - 타일 폴더가 든 설정을 0.3.5 이하에서 열면 설정 파일을 읽지 못해 기본값으로 초기화됩니다(원래 파일은 `config.json.corrupt-<시각>`으로 남음). 0.3.6에서는 폴더 타일이 지원하지 않는 타일로 보이고 안의 타일은 볼 수 없지만, 내용은 지워지지 않습니다. 이전 버전으로 돌아가기 전에 설정을 내보내 두세요.
 
+---
+
+## 네이티브 CLI (`touchdeck-cli`) & 라이브 반영
+
+AI 에이전트나 스크립트가 `config.json`을 안전하게 조회·검증·편집할 수 있는 네이티브 Rust CLI(`touchdeck-cli`)와 실행 중 GUI 자동 반영(Hot-Reload)을 제공합니다.
+
+- **실행 파일 위치**:
+  - NSIS 설치본: `%LOCALAPPDATA%\TouchDeck\touchdeck-cli.exe` (`touchdeck.exe`와 같은 폴더에 함께 설치)
+  - 포터블판: `<포터블 폴더>\touchdeck-cli.exe` (`TouchDeck.exe` · `portable.flag`와 함께 포함)
+  - 단독 CLI / 소스 빌드: 릴리즈의 `TouchDeckCLI-<버전>-windows-x64.exe` 또는 `cd src-tauri && cargo build --release --bin touchdeck-cli` (`src-tauri/target/release/touchdeck-cli.exe`)
+- **주요 명령**: `config path|show|validate|init|set`, `page list|add|rename|remove|move|set-active`, `tile list|get|add|update|remove|move|swap`(폴더 내부 `--folder` 지원), `icon set|clear`, `backup list|create|restore`
+- **안전 장치**: 전역 `--json` 구조화 출력과 종료 코드(`0`~`5`), `--config <path>` 격리, 변경 명령 `--dry-run`, 원자적 임시 파일 교체, `backups/` 자동 회전 백업(최근 30개), Discord DPAPI 비밀값 보존
+- **라이브 반영**: 실행 중인 TouchDeck 창이 `config.json` 변경을 150ms 디바운스로 감지해 자동 반영하며, 자체 저장 무시와 잘못된 JSON 무시로 무한 저장 루프와 상태 손상을 막습니다.
+- **에이전트 가이드**: 전체 명령표, 옵션, 실행 예시는 [`skills/touchdeck-cli/SKILL.md`](skills/touchdeck-cli/SKILL.md)에 정리되어 있습니다.
+
 ## 설치 및 제거
 
 [릴리즈 페이지](https://github.com/ForUltraplayer/TouchDeck/releases/latest)에서 받을 수 있습니다.
 
 | 파일 | 용도 |
 |---|---|
-| `TouchDeck-<버전>-windows-x64-setup.exe` | **설치 파일(권장)**. 사용자 폴더에 설치하고 시작 메뉴·바탕화면 바로가기를 만듭니다. |
-| `TouchDeck-<버전>-windows-x64-portable.zip` | 포터블판. 압축을 푼 폴더의 `data/`에 설정을 저장합니다. |
+| `TouchDeck-<버전>-windows-x64-setup.exe` | **설치 파일(권장)**. 사용자 폴더(`%LOCALAPPDATA%\TouchDeck`)에 `touchdeck.exe`와 `touchdeck-cli.exe`를 함께 설치하고 시작 메뉴·바탕화면 바로가기를 만듭니다. |
+| `TouchDeck-<버전>-windows-x64-portable.zip` | 포터블판. `TouchDeck.exe`, `touchdeck-cli.exe`, `portable.flag`를 포함하며 압축을 푼 폴더의 `data/`에 설정을 저장합니다. |
 | `TouchDeck-<버전>-windows-x64.exe` | 단일 실행 파일. 앱 내 자동 업데이트가 내려받는 파일이며, 직접 쓸 때는 이 파일이 프로그램 본체이므로 지우면 안 됩니다. |
+| `TouchDeckCLI-<버전>-windows-x64.exe` | 단독 CLI 실행 파일. 설치본이나 포터블 ZIP 없이 에이전트·스크립트에서 `config.json`을 다룰 때 사용합니다. |
 | `SHA256SUMS` | 위 파일들의 SHA-256 해시. 앱 내 자동 업데이트는 내려받은 실행 파일을 이 값과 대조한 뒤에만 교체합니다. |
 
 - **제거**: Windows 설정의 **앱 > 설치된 앱**(또는 제어판의 프로그램 제거)에서 TouchDeck을 제거합니다. 시작 프로그램 등록도 함께 지워집니다.
@@ -176,8 +192,15 @@ TouchDeck/
 │       ├── ButtonTile.tsx      # 타일 렌더링 및 터치/포인터 드래그
 │       ├── ButtonEditorModal.tsx  # 버튼 편집 창(미리보기, 탭, 동작 카드)
 │       └── SettingsDrawer.tsx
+├── skills/
+│   └── touchdeck-cli/
+│       └── SKILL.md            # 에이전트용 touchdeck-cli 사용 지침
 └── src-tauri/src/              # Rust Win32 네이티브 백엔드
+    ├── bin/
+    │   └── touchdeck_cli.rs    # touchdeck-cli 콘솔 바이너리 진입점
+    ├── cli/                    # CLI 파서, CRUD, 백업 회전, 검증, 테스트
     ├── config.rs               # 설정 저장/로드 및 포터블 경로 관리
+    ├── watcher.rs              # config.json 외부 변경 감시(라이브 반영)
     ├── win_shell.rs            # .lnk/.url 해석 및 256px Jumbo 아이콘 추출
     ├── win_focus.rs            # 창 복원 및 포그라운드 활성화, 탐색기 중복 방지
     ├── win_media.rs            # Core Audio 볼륨 제어, 미디어 키, 단축키

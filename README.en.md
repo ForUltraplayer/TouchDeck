@@ -114,15 +114,31 @@ A tile folder holds a group of tiles inside one tile. Keep frequent tiles and in
 - When a config file holds folders nested deeper than allowed, the extra folders move to the vault with every tile inside them.
 - Opening a config with tile folders in 0.3.5 or earlier fails to read it and resets the settings to defaults (the original file stays as `config.json.corrupt-<time>`). 0.3.6 shows folder tiles as unsupported and cannot show the tiles inside, but keeps their contents. Export your settings before going back to an older version.
 
+---
+
+## Native CLI (`touchdeck-cli`) & live hot-reload
+
+TouchDeck includes a native Rust CLI (`touchdeck-cli`) for agents and scripts to inspect, validate and edit `config.json` safely, along with live hot-reload in the running GUI.
+
+- **Executable locations**:
+  - NSIS installer: `%LOCALAPPDATA%\TouchDeck\touchdeck-cli.exe` (installed alongside `touchdeck.exe`)
+  - Portable ZIP: `<portable-dir>\touchdeck-cli.exe` (bundled alongside `TouchDeck.exe` and `portable.flag`)
+  - Standalone CLI / source build: `TouchDeckCLI-<version>-windows-x64.exe` from Releases, or `cd src-tauri && cargo build --release --bin touchdeck-cli` (`src-tauri/target/release/touchdeck-cli.exe`)
+- **Commands**: `config path|show|validate|init|set`, `page list|add|rename|remove|move|set-active`, `tile list|get|add|update|remove|move|swap` (supports nested `--folder`), `icon set|clear`, `backup list|create|restore`
+- **Safety**: global `--json` output with exit codes `0`-`5`, `--config <path>` isolation, `--dry-run` preview on mutations, atomic temp-file replacement, rotating backups in `backups/` (keeps the latest 30 automatic backups) and DPAPI Discord secret preservation
+- **Live hot-reload**: the running TouchDeck window watches `config.json` with a 150 ms debounce, suppresses self-saves and identical semantic payloads to avoid save loops, and ignores invalid JSON while keeping the current UI state intact
+- **Agent guide**: full command reference, option tables and runnable examples live in [`skills/touchdeck-cli/SKILL.md`](skills/touchdeck-cli/SKILL.md)
+
 ## Installation and removal
 
 Download it from the [releases page](https://github.com/ForUltraplayer/TouchDeck/releases/latest).
 
 | File | Purpose |
 |---|---|
-| `TouchDeck-<version>-windows-x64-setup.exe` | **Installer (recommended)**. Installs into your user folder and creates Start menu and desktop shortcuts. |
-| `TouchDeck-<version>-windows-x64-portable.zip` | Portable build. Settings are stored in `data/` inside the extracted folder. |
+| `TouchDeck-<version>-windows-x64-setup.exe` | **Installer (recommended)**. Installs both `touchdeck.exe` and `touchdeck-cli.exe` into `%LOCALAPPDATA%\TouchDeck` and creates Start menu and desktop shortcuts. |
+| `TouchDeck-<version>-windows-x64-portable.zip` | Portable build. Includes `TouchDeck.exe`, `touchdeck-cli.exe` and `portable.flag`; settings are stored in `data/` inside the extracted folder. |
 | `TouchDeck-<version>-windows-x64.exe` | Single executable. This is the file the in-app updater downloads; if you run it directly, it is the program itself, so do not delete it. |
+| `TouchDeckCLI-<version>-windows-x64.exe` | Standalone CLI executable for editing `config.json` from agents or scripts without the installer or portable ZIP. |
 | `SHA256SUMS` | SHA-256 hashes of the files above. The in-app updater replaces the app only after the downloaded executable matches this file. |
 
 - **Removal**: uninstall TouchDeck from Windows Settings > **Apps > Installed apps** (or Control Panel > Uninstall a program). Its startup registration is removed as well.
@@ -176,8 +192,15 @@ TouchDeck/
 │       ├── ButtonTile.tsx      # Tile rendering and touch/pointer drag
 │       ├── ButtonEditorModal.tsx  # Button editor (preview, tabs, action cards)
 │       └── SettingsDrawer.tsx
+├── skills/
+│   └── touchdeck-cli/
+│       └── SKILL.md            # Agent instructions for touchdeck-cli
 └── src-tauri/src/              # Rust Win32 native backend
+    ├── bin/
+    │   └── touchdeck_cli.rs    # touchdeck-cli console binary entrypoint
+    ├── cli/                    # CLI parser, CRUD, backup rotation, validation and tests
     ├── config.rs               # Config load/save and portable path handling
+    ├── watcher.rs              # External config.json watcher for live hot-reload
     ├── win_shell.rs            # .lnk/.url resolution and 256px Jumbo icon extraction
     ├── win_focus.rs            # Window restore and foreground activation, Explorer de-duplication
     ├── win_media.rs            # Core Audio volume control, media keys, hotkeys

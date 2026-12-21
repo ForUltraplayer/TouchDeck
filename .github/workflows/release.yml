@@ -68,6 +68,20 @@ jobs:
             throw "Built executable not found at $exeSrc"
           }
 
+          $cliSrc = "src-tauri/target/release/touchdeck-cli.exe"
+          if (-not (Test-Path $cliSrc)) {
+            throw "Built CLI executable not found at $cliSrc"
+          }
+          & $cliSrc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "touchdeck-cli.exe --version failed with exit code $LASTEXITCODE"
+          }
+
+          $nsisScript = "src-tauri/target/release/nsis/x64/installer.nsi"
+          if (-not (Test-Path $nsisScript) -or -not (Select-String -Path $nsisScript -SimpleMatch "touchdeck-cli.exe" -Quiet)) {
+            throw "Generated NSIS installer script does not bundle touchdeck-cli.exe"
+          }
+
           $setupSrc = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setupSrc) {
             throw "Built installer not found under src-tauri/target/release/bundle/nsis"
@@ -82,27 +96,32 @@ jobs:
             -Value "TouchDeck portable mode: settings are stored in the data folder next to TouchDeck.exe."
 
           $exeOut = Join-Path $stage "TouchDeck-$tag-windows-x64.exe"
+          # Prefix with TouchDeckCLI- so pre-0.5.0 updaters (which pick the first .exe not
+          # containing "setup"/"installer" in alphabetical API order) keep picking TouchDeck-...exe.
+          $cliOut = Join-Path $stage "TouchDeckCLI-$tag-windows-x64.exe"
           $zipOut = Join-Path $stage "TouchDeck-$tag-windows-x64-portable.zip"
           Copy-Item $exeSrc $exeOut -Force
+          Copy-Item $cliSrc $cliOut -Force
           Copy-Item $exeSrc (Join-Path $portableDir "TouchDeck.exe") -Force
+          Copy-Item $cliSrc (Join-Path $portableDir "touchdeck-cli.exe") -Force
           Compress-Archive -Path "$portableDir\*" -DestinationPath $zipOut -Force
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [System.IO.Compression.ZipFile]::OpenRead($zipOut)
           try { $zipEntries = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
-          foreach ($required in "TouchDeck.exe", "portable.flag") {
+          foreach ($required in "TouchDeck.exe", "touchdeck-cli.exe", "portable.flag") {
             if ($zipEntries -notcontains $required) {
               throw "Portable zip is missing $required (entries: $($zipEntries -join ', '))"
             }
           }
 
-          # The in-app updater downloads the plain exe (it skips names containing "setup").
+          # The in-app updater downloads the plain exe (it skips names containing "setup", "installer" or "cli").
           $setupOut = Join-Path $stage "TouchDeck-$tag-windows-x64-setup.exe"
           Copy-Item $setupSrc.FullName $setupOut -Force
 
           # sha256sum format; the in-app updater checks the downloaded exe against this file.
           $sumsOut = Join-Path $stage "SHA256SUMS"
-          $sumLines = foreach ($asset in $setupOut, $exeOut, $zipOut) {
+          $sumLines = foreach ($asset in $setupOut, $exeOut, $cliOut, $zipOut) {
             "{0}  {1}" -f (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $asset -Leaf)
           }
           [System.IO.File]::WriteAllText($sumsOut, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
@@ -110,7 +129,7 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $setupOut $exeOut $zipOut $sumsOut --clobber
+            gh release upload $tag $setupOut $exeOut $cliOut $zipOut $sumsOut --clobber
           } else {
-            gh release create $tag $setupOut $exeOut $zipOut $sumsOut --title "TouchDeck $tag" --generate-notes
+            gh release create $tag $setupOut $exeOut $cliOut $zipOut $sumsOut --title "TouchDeck $tag" --generate-notes
           }
