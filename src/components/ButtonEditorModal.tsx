@@ -53,6 +53,7 @@ import {
   type EditorTab,
   type WidgetKindChoice,
 } from "../editorTabs";
+import { keyEventToTokens, parseHotkeyText, unsupportedKeys } from "../hotkey";
 import { LANGUAGES, translate, useI18n, type TKey } from "../i18n";
 import { DEFAULT_TITLE_COLOR, STATE_COLORS } from "../metricColor";
 import type {
@@ -142,29 +143,6 @@ const DEFAULT_NEW_ITEM = (label: string): ButtonItem => ({
 // A label still counts as untouched if it is the default of any language, so it survives a language switch
 const isDefaultLabel = (label: string) =>
   LANGUAGES.some((l) => translate(l, "editor.newButton") === label);
-
-function keyEventToTokens(e: React.KeyboardEvent): string[] | null {
-  const ignore = ["Control", "Shift", "Alt", "Meta"];
-  if (ignore.includes(e.key)) return null;
-
-  const tokens: string[] = [];
-  if (e.ctrlKey) tokens.push("Ctrl");
-  if (e.shiftKey) tokens.push("Shift");
-  if (e.altKey) tokens.push("Alt");
-  if (e.metaKey) tokens.push("Win");
-
-  let main = e.key;
-  if (main === " ") main = "Space";
-  else if (main === "Escape") main = "Esc";
-  else if (main === "ArrowUp") main = "Up";
-  else if (main === "ArrowDown") main = "Down";
-  else if (main === "ArrowLeft") main = "Left";
-  else if (main === "ArrowRight") main = "Right";
-  else if (main.length === 1) main = main.toUpperCase();
-
-  tokens.push(main);
-  return tokens;
-}
 
 export const ButtonEditorModal: React.FC<Props> = ({
   slotIndex,
@@ -370,10 +348,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
           ...base,
           action: {
             type: "hotkey",
-            keys: hotkeyText
-              .split("+")
-              .map((s) => s.trim())
-              .filter(Boolean),
+            keys: parseHotkeyText(hotkeyText),
           },
         });
         break;
@@ -504,6 +479,17 @@ export const ButtonEditorModal: React.FC<Props> = ({
     }
   };
 
+  const recordKey = (e: React.KeyboardEvent) => {
+    if (!recordingKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const tokens = keyEventToTokens(e);
+    if (tokens) {
+      setHotkeyText(tokens.join(" + "));
+      setRecordingKey(false);
+    }
+  };
+
   // The tile as it is saved: the typed hotkey text becomes keys, blank keys of multi steps go
   const finalItem = (): ButtonItem => {
     if (item.action.type === "hotkey") {
@@ -511,10 +497,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
         ...item,
         action: {
           type: "hotkey",
-          keys: hotkeyText
-            .split("+")
-            .map((s) => s.trim())
-            .filter(Boolean),
+          keys: parseHotkeyText(hotkeyText),
         },
       };
     }
@@ -529,7 +512,7 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   ...st,
                   action: {
                     type: "hotkey",
-                    keys: st.action.keys.map((k) => k.trim()).filter(Boolean),
+                    keys: parseHotkeyText(st.action.keys.join("+")),
                   },
                 }
               : st
@@ -540,14 +523,23 @@ export const ButtonEditorModal: React.FC<Props> = ({
     return item;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onSave(slotIndex, finalItem());
-  };
-
   // Changes not saved yet go with a copy, move or vault from the manage tab instead of being lost
   const saved = finalItem();
   const unsaved = initialItem && JSON.stringify(saved) !== JSON.stringify(initialItem) ? saved : undefined;
+  // Says which hotkey keys cannot be sent instead of saving them. Ones the tile already had do not
+  // hold back its other changes.
+  const refuseUnsupportedKeys = () => {
+    const had = initialItem ? unsupportedKeys(initialItem.action) : [];
+    const keys = unsupportedKeys(saved.action).filter((k) => !had.includes(k));
+    if (keys.length > 0) setErrorMsg(t("editor.hotkeyUnsupported", { keys: keys.join(", ") }));
+    return keys.length > 0;
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refuseUnsupportedKeys()) onSave(slotIndex, saved);
+  };
+
   // A press that starts on the backdrop and ends there closes the editor. One that only closes an
   // open popover (a click outside it) does not, nor a drag that ends outside the card.
   const backdropPress = useRef(false);
@@ -1041,15 +1033,10 @@ export const ButtonEditorModal: React.FC<Props> = ({
                       value={recordingKey ? t("editor.hotkeyPrompt") : hotkeyText}
                       readOnly={recordingKey}
                       onChange={(e) => setHotkeyText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (!recordingKey) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const tokens = keyEventToTokens(e);
-                        if (tokens) {
-                          setHotkeyText(tokens.join(" + "));
-                          setRecordingKey(false);
-                        }
+                      onKeyDown={recordKey}
+                      // Windows reports PrintScreen only when it is released
+                      onKeyUp={(e) => {
+                        if (e.key === "PrintScreen") recordKey(e);
                       }}
                       placeholder="Ctrl + Shift + M"
                     />
@@ -1566,18 +1553,20 @@ export const ButtonEditorModal: React.FC<Props> = ({
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() =>
-                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], false, unsaved)
-                      }
+                      onClick={() => {
+                        if (refuseUnsupportedKeys()) return;
+                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], false, unsaved);
+                      }}
                     >
                       <Copy size={13} /> {t("common.duplicate")}
                     </button>
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() =>
-                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], true, unsaved)
-                      }
+                      onClick={() => {
+                        if (refuseUnsupportedKeys()) return;
+                        onTransfer(slotIndex, transferTargets[Math.min(transferIdx, transferTargets.length - 1)], true, unsaved);
+                      }}
                     >
                       {t("common.move")}
                     </button>
@@ -1591,7 +1580,9 @@ export const ButtonEditorModal: React.FC<Props> = ({
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() => onMoveToVault(slotIndex, unsaved)}
+                    onClick={() => {
+                      if (!refuseUnsupportedKeys()) onMoveToVault(slotIndex, unsaved);
+                    }}
                     title={t("editor.vaultTitle")}
                   >
                     <Archive size={14} /> {t("editor.vault")}

@@ -505,3 +505,47 @@ fn cli_returns_structured_json_errors_for_usage_and_missing_targets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn validate_reports_hotkey_keys_that_cannot_be_sent() {
+    let dir = temp_dir("hotkey_keys");
+    let cfg_path = dir.join("config.json");
+    assert_eq!(run_json(&cfg_path, &["config", "init"]).0, 0);
+    let add = |slot: &str, args: &[&str]| {
+        let mut full = vec!["tile", "add", "--page", "0", "--slot", slot];
+        full.extend_from_slice(args);
+        assert_eq!(run_json(&cfg_path, &full).0, 0);
+    };
+
+    add("0", &["--type", "hotkey", "--keys", "Ctrl+Shift+1"]);
+    add("1", &["--type", "hotkey", "--keys", "Ctrl+F13"]);
+    add("2", &["--type", "hotkey", "--key", "Ctrl", "--key", "NumAdd"]);
+    let (code, res) = run_json(&cfg_path, &["config", "validate"]);
+    assert_eq!((code, &res["data"]["errorCount"]), (0, &json!(0)), "{res}");
+
+    // What 0.5.0 recorded for Ctrl+Shift+1, on its own and as a multi step
+    add("3", &["--type", "hotkey", "--keys", "Ctrl+Shift+!"]);
+    add("4", &[
+        "--type", "multi", "--steps-json",
+        r#"[{"action":{"type":"hotkey","keys":["Ctrl","?","Process"]},"delayMs":0}]"#,
+    ]);
+    let (code, res) = run_json(&cfg_path, &["config", "validate"]);
+    assert_eq!(code, 3);
+    let issues: Vec<(&str, &str)> = res["data"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["path"].as_str().unwrap(), i["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        issues,
+        [
+            ("pages[0].slots.3.action.keys", "unsupported hotkey keys: !"),
+            ("pages[0].slots.4.action.steps[0].action.keys", "unsupported hotkey keys: ?, Process"),
+        ]
+    );
+    // Reading a config with such keys leaves them as they are
+    let (_, tile) = run_json(&cfg_path, &["tile", "get", "--page", "0", "--slot", "3"]);
+    assert!(tile.to_string().contains(r#"["Ctrl","Shift","!"]"#), "{tile}");
+    let _ = fs::remove_dir_all(dir);
+}

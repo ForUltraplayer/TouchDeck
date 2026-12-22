@@ -8,6 +8,7 @@ use crate::config::{
 };
 use crate::i18n;
 use crate::stock;
+use crate::win_media;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -1376,6 +1377,18 @@ fn validate_action(
                     level: "error",
                     path: format!("{path}.keys"),
                     message: "hotkey keys must not be empty".into(),
+                });
+            }
+            let unsupported: Vec<&str> = keys
+                .iter()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty() && !win_media::is_supported_key(k))
+                .collect();
+            if !unsupported.is_empty() {
+                issues.push(ValidationIssue {
+                    level: "error",
+                    path: format!("{path}.keys"),
+                    message: format!("unsupported hotkey keys: {}", unsupported.join(", ")),
                 });
             }
         }

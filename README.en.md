@@ -28,7 +28,7 @@ It runs as a **single native app (Tauri v2 + Rust)** with no web server, SQLite 
   - **Volume / microphone mute**: speaker volume and mute (`%` / `MUTE` badge), microphone mute toggle (`MIC ON` / `MIC OFF`)
   - **Audio output switching**: cycle through or pick the active output device (speakers ↔ headset, etc.) with one tap
   - **Media control & now playing (SMTC)**: play/pause, next/previous track, stop, and the title of the track currently playing
-  - **Hotkey recording & multi-actions**: a key-combination recorder and multi-step sequences with delays
+  - **Hotkey recording & multi-actions**: a recorder that stores the keys you press (including `F13`-`F24`, `PrintScreen` and the numpad; keys that can't be sent are reported when you save) and multi-step sequences with delays
   - **Info tiles**: live clock, a **hardware tile (basic source: CPU usage/clock, RAM, GPU usage/temperature/clock/VRAM)**, and a now-playing widget
   - **Stock quote tiles**: show the current price and the change against the previous close for Korean (KRX) and US (NASDAQ / NYSE / NYSE American) stocks, major indices and futures, won exchange rates, WTI crude oil, Bitcoin and Ethereum, with no brokerage account or key. See [details below](#stock-quote-tiles).
   - **LHM and manual sources of the hardware tile**: show up to 4 values from the local web server of a program running on the same PC (e.g. the CPU temperature from LHM) on one tile. See [details below](#hardware-tile-lhm-and-manual-sources).

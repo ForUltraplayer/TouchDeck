@@ -22,13 +22,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12,
+    VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23,
+    VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU,
-    VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5,
+    VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+    VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -456,6 +458,7 @@ pub fn send_media_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
+// src/hotkey.ts keeps the same names for the save check in the editor.
 fn parse_vk(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
     let k = key.trim().to_ascii_uppercase();
     match k.as_str() {
@@ -479,8 +482,9 @@ fn parse_vk(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "DOWN" => Some((VK_DOWN, true)),
         "LEFT" => Some((VK_LEFT, true)),
         "RIGHT" => Some((VK_RIGHT, true)),
+        "PRINTSCREEN" | "PRTSC" => Some((VK_SNAPSHOT, true)),
         "-" | "MINUS" => Some((VK_OEM_MINUS, false)),
-        "=" | "EQUAL" | "PLUS" => Some((VK_OEM_PLUS, false)),
+        "=" | "+" | "EQUAL" | "PLUS" => Some((VK_OEM_PLUS, false)),
         "[" => Some((VK_OEM_4, false)),
         "]" => Some((VK_OEM_6, false)),
         "\\" => Some((VK_OEM_5, false)),
@@ -502,6 +506,34 @@ fn parse_vk(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "F10" => Some((VK_F10, false)),
         "F11" => Some((VK_F11, false)),
         "F12" => Some((VK_F12, false)),
+        "F13" => Some((VK_F13, false)),
+        "F14" => Some((VK_F14, false)),
+        "F15" => Some((VK_F15, false)),
+        "F16" => Some((VK_F16, false)),
+        "F17" => Some((VK_F17, false)),
+        "F18" => Some((VK_F18, false)),
+        "F19" => Some((VK_F19, false)),
+        "F20" => Some((VK_F20, false)),
+        "F21" => Some((VK_F21, false)),
+        "F22" => Some((VK_F22, false)),
+        "F23" => Some((VK_F23, false)),
+        "F24" => Some((VK_F24, false)),
+        "NUM0" | "NUMPAD0" => Some((VK_NUMPAD0, false)),
+        "NUM1" | "NUMPAD1" => Some((VK_NUMPAD1, false)),
+        "NUM2" | "NUMPAD2" => Some((VK_NUMPAD2, false)),
+        "NUM3" | "NUMPAD3" => Some((VK_NUMPAD3, false)),
+        "NUM4" | "NUMPAD4" => Some((VK_NUMPAD4, false)),
+        "NUM5" | "NUMPAD5" => Some((VK_NUMPAD5, false)),
+        "NUM6" | "NUMPAD6" => Some((VK_NUMPAD6, false)),
+        "NUM7" | "NUMPAD7" => Some((VK_NUMPAD7, false)),
+        "NUM8" | "NUMPAD8" => Some((VK_NUMPAD8, false)),
+        "NUM9" | "NUMPAD9" => Some((VK_NUMPAD9, false)),
+        "NUMADD" | "NUMPADADD" => Some((VK_ADD, false)),
+        "NUMSUBTRACT" | "NUMPADSUBTRACT" => Some((VK_SUBTRACT, false)),
+        "NUMMULTIPLY" | "NUMPADMULTIPLY" => Some((VK_MULTIPLY, false)),
+        "NUMDIVIDE" | "NUMPADDIVIDE" => Some((VK_DIVIDE, true)),
+        "NUMDECIMAL" | "NUMPADDECIMAL" => Some((VK_DECIMAL, false)),
+        "NUMENTER" | "NUMPADENTER" => Some((VK_RETURN, true)),
         _ if k.len() == 1 => {
             let ch = k.as_bytes()[0];
             if ch.is_ascii_alphanumeric() {
@@ -512,6 +544,11 @@ fn parse_vk(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
         }
         _ => None,
     }
+}
+
+/// Whether a hotkey may name this key; send_hotkey refuses the whole hotkey otherwise.
+pub fn is_supported_key(key: &str) -> bool {
+    parse_vk(key).is_some()
 }
 
 pub fn send_hotkey(keys: &[String]) -> Result<(), String> {
@@ -586,6 +623,31 @@ mod tests {
         assert_eq!(parse_vk("Left"), Some((VK_LEFT, true)));
         assert_eq!(parse_vk("Win"), Some((VK_LWIN, true)));
         assert_eq!(parse_vk("UnknownKeyName"), None);
+    }
+
+    #[test]
+    fn parse_vk_maps_function_print_screen_and_numpad_keys() {
+        let vk = |code: u16, extended| Some((VIRTUAL_KEY(code), extended));
+        assert_eq!(parse_vk("F12"), vk(0x7B, false));
+        assert_eq!(parse_vk("F13"), vk(0x7C, false));
+        assert_eq!(parse_vk("F24"), vk(0x87, false));
+        assert_eq!(parse_vk("F25"), None);
+        assert_eq!(parse_vk("PrintScreen"), vk(0x2C, true));
+        assert_eq!(parse_vk("Num0"), vk(0x60, false));
+        assert_eq!(parse_vk("Numpad9"), vk(0x69, false));
+        assert_eq!(parse_vk("NumMultiply"), vk(0x6A, false));
+        assert_eq!(parse_vk("NumAdd"), vk(0x6B, false));
+        assert_eq!(parse_vk("NumSubtract"), vk(0x6D, false));
+        assert_eq!(parse_vk("NumDecimal"), vk(0x6E, false));
+        // The numpad's / and Enter are the extended ones of their pair
+        assert_eq!(parse_vk("NumDivide"), vk(0x6F, true));
+        assert_eq!(parse_vk("NumEnter"), vk(0x0D, true));
+        assert_eq!(parse_vk("Enter"), vk(0x0D, false));
+        // The top row digit stays its own key, and "+" is the "=" key
+        assert_eq!(parse_vk("1"), vk(0x31, false));
+        assert_eq!(parse_vk("+"), parse_vk("="));
+        // What Shift types is not a key
+        assert_eq!(parse_vk("!"), None);
     }
 
     #[test]
