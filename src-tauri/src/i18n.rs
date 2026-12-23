@@ -145,6 +145,10 @@ pub enum Text {
     TempFileSaveFailed,
     UpdateScriptFailed,
     UpdaterLaunchFailed,
+    CliUpdateAssetMissing,
+    CliUpdateDownloadFailed,
+    CliUpdateChecksumMismatch,
+    CliUpdateLocked,
 }
 
 impl Text {
@@ -405,6 +409,26 @@ impl Text {
                 "Failed to start the updater",
                 "アップデーターの起動に失敗しました",
             ],
+            Text::CliUpdateAssetMissing => [
+                "TouchDeck은 업데이트했지만 이 릴리즈에 touchdeck-cli.exe가 없어 CLI는 갱신하지 못했습니다. 릴리즈 페이지에서 확인해 주세요.",
+                "TouchDeck was updated, but touchdeck-cli.exe was not found in this release, so the CLI was not updated. Please check the releases page.",
+                "TouchDeck は更新されましたが、このリリースに touchdeck-cli.exe が見つからなかったため CLI は更新されませんでした。リリースページを確認してください。",
+            ],
+            Text::CliUpdateDownloadFailed => [
+                "TouchDeck은 업데이트했지만 touchdeck-cli.exe 다운로드에 실패해 CLI는 갱신하지 못했습니다. 릴리즈 페이지에서 직접 내려받아 교체해 주세요.",
+                "TouchDeck was updated, but downloading touchdeck-cli.exe failed, so the CLI was not updated. Please download it from the releases page.",
+                "TouchDeck は更新されましたが、touchdeck-cli.exe のダウンロードに失敗したため CLI は更新されませんでした。リリースページから直接ダウンロードして置き換えてください。",
+            ],
+            Text::CliUpdateChecksumMismatch => [
+                "TouchDeck은 업데이트했지만 touchdeck-cli.exe의 해시가 SHA256SUMS와 달라 CLI는 교체하지 않았습니다. 릴리즈 페이지에서 직접 확인해 주세요.",
+                "TouchDeck was updated, but touchdeck-cli.exe did not match SHA256SUMS, so the CLI was not replaced. Please check the releases page.",
+                "TouchDeck は更新されましたが、touchdeck-cli.exe のハッシュが SHA256SUMS と一致しなかったため CLI は置き換えませんでした。リリースページで確認してください。",
+            ],
+            Text::CliUpdateLocked => [
+                "TouchDeck은 업데이트했지만 touchdeck-cli.exe가 사용 중이어서 CLI를 교체하지 못했습니다. 실행 중인 CLI를 종료한 뒤 다시 업데이트하거나 릴리즈 페이지에서 교체해 주세요.",
+                "TouchDeck was updated, but touchdeck-cli.exe was in use and could not be replaced. Close any running CLI process and update again or replace it from the releases page.",
+                "TouchDeck は更新されましたが、touchdeck-cli.exe が使用中のため CLI を置き換えられませんでした。実行中の CLI を終了してから再度更新するか、リリースページから置き換えてください。",
+            ],
         };
         all[lang as usize]
     }
@@ -474,5 +498,19 @@ mod tests {
         assert_eq!(Text::TrayQuit.in_lang(Lang::Ko), "종료");
         assert_eq!(Text::TrayQuit.in_lang(Lang::En), "Quit");
         assert_eq!(Text::TrayQuit.in_lang(Lang::Ja), "終了");
+    }
+
+    #[test]
+    fn cli_update_notices_have_all_languages() {
+        for text in [
+            Text::CliUpdateAssetMissing,
+            Text::CliUpdateDownloadFailed,
+            Text::CliUpdateChecksumMismatch,
+            Text::CliUpdateLocked,
+        ] {
+            for lang in [Lang::Ko, Lang::En, Lang::Ja] {
+                assert!(!text.in_lang(lang).trim().is_empty());
+            }
+        }
     }
 }

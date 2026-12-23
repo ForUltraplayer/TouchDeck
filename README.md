@@ -43,7 +43,7 @@
 - **Stream Deck 제어 & 위젯 타일**: 버튼 보관함 · 기본 프리셋 서랍, Discord 양방향 RPC(`discord-ipc-0` + OAuth2), 볼륨 · 마이크 음소거 · 오디오 출력 장치 전환, SMTC 미디어 제어 · 현재 곡 제목, 단축키 녹화(`F13`~`F24` · `PrintScreen` · 숫자패드 포함) 및 딜레이 멀티 액션, 시계 · 하드웨어(기본 / LHM / 직접 입력) · 주식/지수/환율/코인 시세 타일을 제공합니다.
 - **멀티 페이지 · 타일 폴더 · 자유로운 디자인**: 좌우 스와이프와 여러 단의 중첩 타일 폴더를 지원합니다. `2×1`~`10×8` 격자, `76px`~`180px` 칸 크기, 단색/그라데이션/이미지 배경(블러 · 어둡기), 3종 버튼 스타일(솔리드 / 반투명 글래스 / 투명+그림자), 미리보기 포함 5탭 편집 창(**동작 · 데이터 · 표시 항목 · 모양 · 관리**)을 제공합니다.
 - **네이티브 CLI (`touchdeck-cli`) & 라이브 반영**: AI 에이전트와 스크립트에서 `config.json`을 안전하게 편집하고, 실행 중인 앱이 150 ms 디바운스로 즉시 반영(Hot-Reload)합니다.
-- **자동 업데이트 & 안정적인 창 관리**: 시작 시 `ForUltraplayer/TouchDeck` 최신 릴리스를 확인하고 `SHA256SUMS` 검증 후 원클릭 교체 · 재시작을 지원합니다. `skipTaskbar` 트레이 관리, 멀티모니터 좌표 자동 보정, `Win+D` 방어, Windows 시작 프로그램 등록/해제를 제공합니다.
+- **자동 업데이트 & 안정적인 창 관리**: 시작 시 `ForUltraplayer/TouchDeck` 최신 릴리스를 확인하고 `SHA256SUMS` 검증 후 본체와 `touchdeck-cli.exe`(설치본 · 포터블판, 또는 같은 폴더에 이미 있는 경우)의 원클릭 교체 · 재시작을 지원합니다. `skipTaskbar` 트레이 관리, 멀티모니터 좌표 자동 보정, `Win+D` 방어, Windows 시작 프로그램 등록/해제를 제공합니다.
 
 ## 설치
 
@@ -54,7 +54,7 @@
 | `TouchDeck-<버전>-windows-x64-setup.exe` | **설치 파일(권장)**. `%LOCALAPPDATA%\TouchDeck`에 `touchdeck.exe`와 `touchdeck-cli.exe`를 함께 설치하고 시작 메뉴 · 바탕화면 바로가기를 만듭니다. |
 | `TouchDeck-<버전>-windows-x64-portable.zip` | 포터블판. `TouchDeck.exe`, `touchdeck-cli.exe`, `portable.flag`를 포함하며 압축을 푼 폴더의 `data/`에 설정을 저장합니다. |
 | `TouchDeck-<버전>-windows-x64.exe` | 단일 실행 파일. 앱 내 자동 업데이트가 내려받는 파일이며, 직접 쓸 때는 이 파일이 프로그램 본체이므로 지우면 안 됩니다. |
-| `TouchDeckCLI-<버전>-windows-x64.exe` | 단독 CLI 실행 파일. 설치본이나 포터블 ZIP 없이 에이전트 · 스크립트에서 `config.json`을 다룰 때 사용합니다. |
+| `TouchDeckCLI-<버전>-windows-x64.exe` | 단독 CLI 실행 파일. 설치본 · 포터블판(또는 실행 파일 옆에 `touchdeck-cli.exe`가 이미 있는 경우)의 앱 내 자동 업데이트가 함께 내려받아 갱신하며, 설치본이나 포터블 ZIP 없이 단독으로도 사용할 수 있습니다. |
 | `SHA256SUMS` | 위 파일들의 SHA-256 해시. 앱 내 자동 업데이트는 이 값과 대조한 뒤에만 교체합니다. |
 
 제거는 Windows 설정의 **앱 > 설치된 앱**(또는 제어판의 프로그램 제거)에서 진행하면 시작 프로그램 등록까지 함께 정리됩니다. 버튼 설정과 아이콘은 `%APPDATA%\TouchDeck`에 남으므로 완전히 지우려면 해당 폴더를 직접 삭제하세요.

@@ -86,7 +86,12 @@ async fn get_config() -> Result<DeckConfig, String> {
 
 #[tauri::command]
 fn take_config_notice() -> Option<String> {
-    config::take_config_notice()
+    match (config::take_config_notice(), win_updater::take_update_notice()) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 #[tauri::command]
@@ -846,6 +851,9 @@ pub fn run() {
             let startup_cfg = load_config();
             if let Err(ref e) = startup_cfg {
                 append_startup_log(&format!("startup config load failed: {e}"));
+            }
+            if let Some(notice) = win_updater::load_pending_update_notice() {
+                append_startup_log(&format!("update notice: {notice}"));
             }
             let saved_autostart = startup_cfg.as_ref().ok().and_then(|c| c.autostart);
             let lang = i18n::current();

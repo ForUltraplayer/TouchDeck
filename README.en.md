@@ -43,7 +43,7 @@ It lives quietly in the system tray and covers drag-and-drop app launching, Disc
 - **Stream Deck controls & live widgets**: Includes a button vault and preset drawer, two-way Discord RPC (`discord-ipc-0` + OAuth2), speaker/mic mute and audio output switching, SMTC media controls and now playing title, hotkey recorder (`F13`–`F24`, `PrintScreen`, numpad) with delayed multi-actions, clock, hardware tiles (Basic / LHM / Manual), and stock/index/FX/crypto quote tiles.
 - **Multi-page layouts, nested folders & custom styling**: Supports left/right swipe paging and multi-level tile folders. Configure `2×1`–`10×8` grids, `76px`–`180px` slots, solid/gradient/image backgrounds (blur & dim), 3 button styles (solid / translucent glass / transparent + shadow), and a 5-tab editor (**Action · Data · Shown items · Look · Manage**) with live preview.
 - **Native CLI (`touchdeck-cli`) & live hot-reload**: Safely inspect, validate, and edit `config.json` from scripts or AI agents while the running GUI reloads changes with a 150 ms debounce.
-- **Auto-update & multi-monitor stability**: Tracks the latest `ForUltraplayer/TouchDeck` release with `SHA256SUMS` verification and one-click replacement, stays off the taskbar (`skipTaskbar`), clamps off-screen coordinates across monitor changes, guards against `Win+D`, and toggles Windows startup registration.
+- **Auto-update & multi-monitor stability**: Tracks the latest `ForUltraplayer/TouchDeck` release with `SHA256SUMS` verification and one-click replacement of the app and `touchdeck-cli.exe` (in installer/portable builds, or when already beside the executable), stays off the taskbar (`skipTaskbar`), clamps off-screen coordinates across monitor changes, guards against `Win+D`, and toggles Windows startup registration.
 
 ## Installation
 
@@ -54,8 +54,8 @@ Download a build from [GitHub Releases](https://github.com/ForUltraplayer/TouchD
 | `TouchDeck-<version>-windows-x64-setup.exe` | **Installer (recommended)**. Installs both `touchdeck.exe` and `touchdeck-cli.exe` into `%LOCALAPPDATA%\TouchDeck` and creates Start menu and desktop shortcuts. |
 | `TouchDeck-<version>-windows-x64-portable.zip` | Portable build. Includes `TouchDeck.exe`, `touchdeck-cli.exe`, and `portable.flag`; stores settings in `data/` inside the extracted folder. |
 | `TouchDeck-<version>-windows-x64.exe` | Single executable. Downloaded by the in-app updater; if run directly, this file is the program itself, so do not delete it. |
-| `TouchDeckCLI-<version>-windows-x64.exe` | Standalone CLI executable for editing `config.json` from agents or scripts without the installer or portable ZIP. |
-| `SHA256SUMS` | SHA-256 hashes of the files above. The in-app updater replaces the app only after verifying against this file. |
+| `TouchDeckCLI-<version>-windows-x64.exe` | Standalone CLI executable. Also downloaded and updated by the in-app updater for installer/portable builds (or when `touchdeck-cli.exe` already sits beside the app), and usable standalone without the installer or portable ZIP. |
+| `SHA256SUMS` | SHA-256 hashes of the files above. The in-app updater replaces executables only after verifying against this file. |
 
 Uninstall via Windows Settings > **Apps > Installed apps** (or Control Panel > Uninstall a program); startup registration is removed automatically. Button settings and icons remain in `%APPDATA%\TouchDeck` until deleted manually.
 
